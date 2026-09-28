@@ -213,4 +213,34 @@ emulator_settings:
   # Relative step for the finite-difference gradient over the emulator
   fd_rel_step: 1.0e-3
 
+# ---- History matching (autoemulate HistoryMatchingWorkflow) ----
+# ./run_history_matching.sh <num_processors>, after training an emulator (above) with a
+# probabilistic model (e.g. models: GaussianProcessRBF) -- implausibility needs its variance.
+# Each wave scores n_test_samples candidates with the emulator, rules out those whose
+# rank-th largest implausibility |obs - mean| / sqrt(var_em + var_obs + var_disc) exceeds
+# threshold, simulates n_simulations of the survivors (NROY) and refits the emulator.
+# Results, including a params_for_id narrowed to the NROY box, go to
+# <emulator_dir>/history_matching/.
+do_history_matching: false
+history_matching_settings:
+  n_waves: 5
+  n_simulations: 50
+  n_test_samples: 10000
+  max_retries: 3
+  # stop once more than this fraction of a wave's candidates is NROY
+  frac_nroy_stop: 0.9
+  threshold: 3.0
+  rank: 1
+  # model-discrepancy std as a fraction of each observed value
+  model_discrepancy_frac: 0.0
+  # kernel_density_estimation data_items are judged against a KDE of their data_points:
+  # hdr (probability-calibrated, handles several modes) or likelihood_ratio
+  kde_implausibility: hdr
+  scaling_factor: 0.1
+  refit_emulator_on_last_wave: true
+  refit_on_all_data: true
+  random_seed: 0
+  # save autoemulate's plots (per-wave NROY pair plots, per-parameter wave evolution)
+  plot: true
+
 plot_predictions: true
