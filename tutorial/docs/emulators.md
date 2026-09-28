@@ -212,6 +212,180 @@ Set `use_emulator: true` and run any of the usual scripts unchanged:
 Nothing else in the configuration changes. To sanity-check a result, run the same analysis with
 `use_emulator: false` and compare — that is what keeping `solver:` meaningful is for.
 
+## History matching
+
+**History matching** rules parameter space *out* instead of searching for one best fit. It is a
+good first step when the `params_for_id` box is wide. It finds the region that is still
+consistent with the data, and you then calibrate, run UQ, or train a sharper emulator inside
+it. CA runs [autoemulate](https://github.com/alan-turing-institute/autoemulate)'s built-in
+`HistoryMatchingWorkflow` against your trained emulator.
+
+For a candidate θ, the emulator's mean and variance give each scalar feature *i* an
+**implausibility**
+
+```
+I_i(θ) = |z_i − E[f_i(θ)]| / sqrt(Var_emulator + Var_discrepancy + Var_obs)
+```
+
+where *z<sub>i</sub>* is the observed `value` and Var<sub>obs</sub> is its `std`². θ is
+**ruled out** when the `rank`-th largest *I<sub>i</sub>* exceeds `threshold` (default 3, the
+3σ rule). Everything else is **NROY**, "not ruled out yet". Each **wave** then:
+
+1. scores `n_test_samples` candidates with the emulator. Wave 1 draws them over the whole box;
+   later waves draw a Gaussian cloud around the previous wave's NROY points;
+2. runs the **real solver** at `n_simulations` of the NROY candidates, spread across the MPI
+   ranks;
+3. refits the emulator on those simulations, so it gets sharper exactly where the plausible
+   region is.
+
+### Running it
+
+Train an emulator first. It **must be probabilistic**, i.e. it has to predict a variance, so
+use a Gaussian process:
+
+```yaml
+emulator_settings:
+  models: GaussianProcessRBF
+```
+
+```bash
+./run_emulator_training.sh 8
+./run_history_matching.sh 8        # or: mpiexec -n 8 cuflynx-history-matching
+```
+
+The emulator is checked the same way as for any other use (`min_r2`, stale model/obs/bounds).
+The script prints one line per wave:
+
+```
+[history matching] up to 5 waves of 50 simulations over 2 parameter(s) and 2 feature(s)
+    wave 1: 465/10000 NROY (4.7%)
+    wave 2: 9100/10000 NROY (91.0%)
+[history matching] stopped: n_waves reached. Results in .../emulators/<prefix>_<obs>/history_matching
+Narrowed params_for_id written to .../history_matching/<prefix>_params_for_id_nroy.csv
+```
+
+!!! note "Why the NROY fraction jumps after wave 1"
+    Wave 1 samples the whole box, so its NROY fraction is the share of the box that is
+    plausible. Later waves sample *around* the NROY set, so most of their candidates survive.
+    The workflow stops once that fraction exceeds `frac_nroy_stop`, meaning a further wave would
+    rule out little more. The size of the plausible region is best read from `nroy_bounds.csv`
+    and the plots, not from the fractions of later waves.
+
+### Settings
+
+All in `history_matching_settings`. Except for `model_discrepancy_frac` and `plot`, each one is
+the autoemulate argument of the same name.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `n_waves` | 5 | maximum number of waves |
+| `n_simulations` | 50 | real-solver runs per wave, used to refit the emulator |
+| `n_test_samples` | 10000 | candidates scored with the emulator per wave |
+| `max_retries` | 3 | redraws per wave while looking for `n_simulations` NROY candidates |
+| `frac_nroy_stop` | 0.9 | stop once a wave's NROY fraction exceeds this |
+| `threshold` | 3.0 | implausibility cut-off |
+| `rank` | 1 | compare the rank-th largest *I<sub>i</sub>*: 1 = max over features (strictest), 2 tolerates one feature failing, … |
+| `model_discrepancy_frac` | 0.0 | model-discrepancy std as a fraction of each observed value |
+| `kde_implausibility` | hdr | how a `kernel_density_estimation` data item is judged: `hdr` or `likelihood_ratio` (see below) |
+| `scaling_factor` | 0.1 | std of the cloud around NROY points, as a fraction of the NROY range |
+| `refit_emulator_on_last_wave` | true | refit after the final wave too |
+| `refit_on_all_data` | true | refit on every simulation so far (including the original training design), not just the latest wave |
+| `random_seed` | 0 | makes candidate sampling repeatable |
+| `plot` | true | save the plots below |
+
+Some details:
+
+* **`model_discrepancy_frac`**: autoemulate takes a single discrepancy value for all outputs.
+  CA scales each feature separately, so one number would mean something different for every
+  feature. CA instead adds `(frac × |z_i|)²` to each feature's observation variance, which
+  gives the same denominator as above.
+* **Zero-weight data items** are carried along but never rule anything out (infinite variance),
+  matching how the cost ignores them.
+* A data item with `std: 0` and no discrepancy is refused, because any emulator error would
+  rule every θ out.
+* Items whose ground truth is a distribution other than a KDE (`poisson_MLE`,
+  `com_poisson_MLE`, `multimodal_gaussian`) are **refused**, with the item named. They have no
+  `value`/`std`, and history matching does not support them yet. Give them weight 0 in the
+  obs_data used for history matching.
+* If a wave cannot find `n_simulations` NROY candidates within `max_retries`, the run **stops
+  early and keeps the completed waves**. The reason is recorded in `summary.json`.
+
+### Observations known only as measurements (KDE)
+
+A data item with `cost_type: kernel_density_estimation` gives its ground truth as measured
+samples (`"prob_dist_params": {"data_points": [...]}`) rather than a `value` and `std`. History
+matching compares the emulator's prediction to a **KDE of those samples**, the same KDE the
+calibration cost uses, with the same `cost_kwargs.bandwidth`. It does not reduce the samples to
+a mean and std: for a skewed or multimodal data set the mean can fall where there is no data at
+all.
+
+The emulator's own uncertainty is included exactly. Its prediction is Gaussian, N(μ, v), and
+the KDE is a sum of Gaussian kernels of width h, so averaging over the emulator's uncertainty
+just widens every kernel:
+
+```
+p(y) = mean_j N(y ; x_j, h² + v + v_discrepancy)
+```
+
+An uncertain emulator therefore flattens the density and rules out less, just as it does for a
+value/std item. `kde_implausibility` sets how that density becomes an implausibility:
+
+* **`hdr`** (default). Take the probability *q* of the region where the density is higher
+  than at the prediction, and set `I = Φ⁻¹((1 + q)/2)`. So `threshold: 3` means "outside the
+  densest region holding 99.7% of the data", for **any shape** of data. That region can be
+  several separate intervals, so a smaller second peak that holds a real share of the data
+  stays plausible, while the gap between peaks is ruled out.
+* **`likelihood_ratio`**: `I = sqrt(2·log(peak density / density at the prediction))`. This
+  compares against the tallest peak only, so a smaller second peak is penalised for being
+  smaller.
+
+For a Gaussian-shaped data set both give the usual `|z − μ|/σ`. KDE items and value/std items
+therefore share one scale, and `threshold` and `rank` work across a mix of them.
+
+!!! note "Cost"
+    A KDE item costs about 6 s per 10000 candidates for 200 data points (it grows linearly with
+    both). This is paid each wave, and on each retry. Value/std items are essentially free.
+    With very large data sets, lower `n_test_samples` or thin the data points.
+
+With few data points (roughly 20 or fewer), the tails of the KDE come from the Gaussian kernel
+rather than the data. Implausibility far out in the tails then mostly reflects the bandwidth.
+
+### Outputs
+
+Written to `<emulator_dir>/history_matching/`:
+
+| File | What it is |
+|---|---|
+| `summary.json` | settings, why it stopped, NROY count and fraction per wave, list of plots |
+| `waves.npz` | per wave: every candidate θ (model units), its per-feature implausibility and the NROY mask |
+| `simulations.npz` | every real-solver run (θ and features), the emulator's original design included |
+| `nroy_samples.csv` | the last wave's NROY candidates |
+| `nroy_bounds.csv` | original and NROY min/max for each `params_for_id` entry |
+| `<params_for_id>_nroy.csv` | a copy of your params_for_id file with `min`/`max` narrowed to the NROY box |
+| `wave<N>_nroy.png` | autoemulate's `plot_run`: pair plot of wave *N*'s NROY candidates, coloured by implausibility |
+| `<param>_wave_evolution.png` | that parameter's NROY distribution per wave, as a violin with a box plot overlaid (autoemulate's `plot_wave_evolution` layout, plus the violin so a multimodal or skewed NROY set is visible) |
+
+Plots use model units and the `params_for_id` ranges as axis limits. A `/` in a parameter label
+becomes `.` in filenames (`aortic_root/C` → `aortic_root.C_wave_evolution.png`).
+
+The narrowed params_for_id file is the hand-off to the next step. Point `params_for_id_file` at
+it and retrain the emulator inside the smaller box (usually a big jump in R²), or run
+calibration/MCMC there.
+
+### What to watch
+
+* **The emulator's variance drives everything.** If the emulator is very uncertain, 3σ covers
+  most of the output range and nothing is ruled out. If it is *overconfident* (reported std
+  smaller than its real error), the true parameters can be ruled out. Before trusting a result,
+  compare the held-out errors in `emulator_validation.npz` with the emulator's predicted std.
+  More training samples or tuning (`n_iter`) change this in both directions.
+* History matching keeps **everything** consistent with the data. It is not a posterior. A
+  parameter the data cannot constrain will stay wide, which is the correct answer.
+* The stopping rule is autoemulate's. User-defined implausibility measures and stopping
+  criteria are not yet supported.
+* `do_history_matching: true` also runs this step inside a `cuflynx-generate-pipeline`
+  bundle, right after emulator training.
+
 ## When CA refuses
 
 An unvalidated emulator does not fail loudly; it returns plausible wrong numbers, and every
@@ -226,6 +400,9 @@ refuses rather than proceeding quietly:
 | A `series` or `frequency` data item | refused: the emulator predicts scalars only |
 | `reuse_samples: true` with no previous emulator, or one saved without its samples | refused, naming the directory it looked in — train once without the setting first |
 | `reuse_samples: true` after the bounds, obs_data, protocol or model changed | refused as **stale** — retrain with `reuse_samples: false` |
+| History matching with an emulator that predicts no variance (e.g. `RandomForest`) | refused: implausibility needs one — retrain with a Gaussian process |
+| History matching with a data item of `std: 0` and no `model_discrepancy_frac` | refused, naming the item |
+| History matching with a weighted `poisson_MLE` / `com_poisson_MLE` / `multimodal_gaussian` item | refused, naming it: give it weight 0 in the obs_data used for history matching |
 | `autoemulate` not installed | refused, naming the install command |
 
 An emulator is an interpolant. Outside the box it was trained in it is an extrapolation with no
@@ -320,6 +497,29 @@ pid = CVS0DParamID.init_from_dict(inp)   # calibrates against the emulator
 
 `EmulatorTrainer.init_from_dict` always builds its engine with `use_emulator` forced off, so
 training runs the real solver even when the config asks for an emulator elsewhere.
+
+History matching over that emulator:
+
+```python
+from libcuflynx.emulators import history_matching as hm
+
+trainer = EmulatorTrainer.init_from_dict(inp)
+bundle = hm.load_bundle_for(trainer, min_r2=0.9)            # checks it is current and has a variance
+settings = {"n_waves": 4, "n_simulations": 30, "threshold": 3.0}
+workflow = hm.run_history_matching(trainer, bundle, settings, comm=trainer.comm)
+
+if workflow is not None:                                     # rank 0 only
+    print(hm.wave_summary(workflow))
+    nroy = hm.nroy_theta(workflow, bundle)                   # last wave's NROY θ, model units
+    hm.save_results(workflow, bundle, trainer, settings, "hm_out",
+                    params_for_id_path=inp["params_for_id_path"])
+    # or just the plots, marking a known value:
+    hm.plot_results(workflow, bundle, trainer, "hm_out", ref_val={"aortic_root/C": 2e-9})
+```
+
+`workflow` is autoemulate's own `HistoryMatchingWorkflow`, so its other methods are available
+too. Note that it works in the emulator's scaled coordinates. Use `nroy_theta` and the saved
+files for values in model units.
 
 ## Notes
 

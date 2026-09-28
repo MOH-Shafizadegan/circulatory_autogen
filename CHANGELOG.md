@@ -5,6 +5,41 @@ next release; add to that section as you land a change.
 
 ## Unreleased
 
+### Added — history matching over an emulator (`cuflynx-history-matching`)
+
+autoemulate's built-in `HistoryMatchingWorkflow` now runs against a CA emulator. Train one
+first (`do_emulation`, with a probabilistic model such as `GaussianProcessRBF` — implausibility
+needs the emulator's variance), then run `./run_history_matching.sh N` or
+`mpiexec -n N cuflynx-history-matching`. Each wave scores candidates with the emulator, rules
+out those whose implausibility `|obs - mean| / sqrt(var_em + var_obs + var_disc)` exceeds
+`threshold`, simulates some of the survivors with the truth solver (spread over the MPI ranks)
+and refits the emulator on them. Settings live in `history_matching_settings` and are declared
+in `ANALYSIS_OPTIONS['history_matching']`; each is the autoemulate argument of the same name,
+bar `model_discrepancy_frac` (a per-feature discrepancy std as a fraction of the observed
+value, since autoemulate's single scalar would mean something different per scaled feature).
+Zero-weight data_items are carried but never rule anything out. Results go to
+`<emulator_dir>/history_matching/`: per-wave candidates and implausibilities, every
+simulation, the final NROY samples and bounds, and a copy of the params_for_id file narrowed
+to the NROY box, plus autoemulate's own plots (`plot_run` pair plots of each wave's NROY
+candidates, and per parameter the NROY distribution by wave as a violin with a box plot
+overlaid, in autoemulate's `plot_wave_evolution` layout; all drawn in model units; `plot: false` skips
+them). `do_history_matching` also gates a stage in `cuflynx-generate-pipeline`
+bundles.
+
+**Non-Gaussian observations.** A `kernel_density_estimation` data item (ground truth given as
+`data_points`) is judged against a KDE of those points, built with the cost's own bandwidth,
+with the emulator variance added exactly by widening the kernels. The implausibility is
+`kde_implausibility: hdr` (default): the sigma-equivalent of the probability of the region
+denser than the prediction, so `threshold` keeps its 99.7% meaning for any shape and a minor
+mode carrying real mass stays plausible. `likelihood_ratio` compares against the tallest mode
+instead. Both reduce to `|z - mu| / sigma` for Gaussian data, so KDE and value/std items mix
+under one `threshold`/`rank`. This is done by overriding autoemulate's
+`calculate_implausibility` per feature; everything else is autoemulate's. Weighted
+`poisson_MLE`, `com_poisson_MLE` and `multimodal_gaussian` items are refused with a message
+(give them weight 0). Before that check they reached the implausibility as NaN, which ruled
+out every candidate without any error. The stopping rule is autoemulate's (NROY fraction above `frac_nroy_stop`, or too few
+NROY candidates to fill a wave).
+
 ## 0.7.3 — 2026-09-05
 
 ### Changed! — `calculate_two_observable_difference` takes `subtract_from` / `subtract_this`

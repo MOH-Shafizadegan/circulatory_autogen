@@ -33,6 +33,7 @@ Runs are launched via shell scripts in `user_run_files/`. Each one invokes a **c
 | `run_sensitivity_analysis.sh` | `cuflynx-sensitivity` → `sensitivity_analysis_run_script` | Sobol SA (`mpiexec`) |
 | `run_identifiability_analysis.sh` | `cuflynx-identifiability` → `identifiability_run_script` | Laplace / profile-likelihood |
 | `run_emulator_training.sh` (arg: `num_processors`, uses `mpiexec`) | `cuflynx-train-emulator` → `train_emulator_run_script` | Train a surrogate of the obs features |
+| `run_history_matching.sh` (arg: `num_processors`, uses `mpiexec`) | `cuflynx-history-matching` → `history_matching_run_script` | autoemulate history matching over a trained (probabilistic) emulator; narrows params_for_id to the NROY box |
 | `plot_param_id.sh` | `cuflynx-plot` → `plot_param_id_script` | Plot calibration results |
 | _(no run script)_ | `cuflynx-generate-pipeline` → `generate_pipeline_script` | Write a self-contained bundle — model, resources, a `user_inputs_*.yaml` with every path relative, and a `run_pipeline.py` — that reruns the study elsewhere. Not driven by a `user_run_files/*.sh`: it takes `--user-inputs` and `--output-dir` directly. |
 
@@ -107,7 +108,7 @@ Each setting is a descriptor `{name, type, default, required, description, choic
 | `param_id/` | `paramID.py` (calibration), `optimisers.py`, `differentiable.py` + `math_backend.py` + `operation_funcs.py` (AD), `plot_outputs.py`. |
 | `protocol_runners/` | `protocol_runner.py`, `protocol_executor.py` — the multi-experiment/sub-experiment simulation loop. |
 | `sensitivity_analysis/` | `sensitivityAnalysis.py`, `sobolSA.py`. |
-| `emulators/` | `emulator_trainer.py` (design -> simulate -> fit -> validate -> persist; `emulator_settings.reuse_samples` skips the first two and refits the samples a previous run saved, refusing when their fingerprint no longer matches the run at hand), `emulator_bundle.py` (the artefact + every refusal rule, plus `error_stats()` / `error_points()` -- the per-feature held-out statistics and the held-out points themselves, which is what an error analysis is drawn from). Backend: optional `autoemulate`. |
+| `emulators/` | `emulator_trainer.py` (design -> simulate -> fit -> validate -> persist; `emulator_settings.reuse_samples` skips the first two and refits the samples a previous run saved, refusing when their fingerprint no longer matches the run at hand), `history_matching.py` (autoemulate `HistoryMatchingWorkflow` run in the bundle's scaled coordinates; its `Simulator` adapter batches truth runs through `EmulatorTrainer.evaluate` across ranks), `emulator_bundle.py` (the artefact + every refusal rule, plus `error_stats()` / `error_points()` -- the per-feature held-out statistics and the held-out points themselves, which is what an error analysis is drawn from). Backend: optional `autoemulate`. |
 | `identifiabilty_analysis/` | `identifiabilityAnalysis.py` (note the dir is spelled `identifiabilty`). |
 | `parsers/` | `ModelParsers.py`, `PrimitiveParsers.py`, `OMEXParsers.py` — CSV/YAML/JSON/OMEX loading. `MyokitParsers.py` (`.mmt`) and `EasyMLParsers.py` (openCARP `.model`) read other model formats into CellML at the door, so nothing downstream learns a second format — see `tutorial/docs/model-formats.md`. |
 | `models/` | `LumpedModels.py` (`CVS0DModel`). `checks/LumpedModelChecks.py` validates structure/connectivity. |
@@ -166,6 +167,7 @@ Add/extend tests in `tests/` for **every feature and bugfix**; a bugfix should i
 | `test_param_id.py` | Calibration across optimisers (`integration`, `slow`, `mpi`, `compare_optimisers`) |
 | `test_sensitivity_analysis.py` | Sobol SA (`integration`, `mpi`) |
 | `test_emulator_settings.py`, `test_emulator_solver_helper.py` | Emulator artefact, refusals and the cost-path seam, with a stub emulator (`unit`, no autoemulate) |
+| `test_history_matching.py` | Observation scaling (`unit`) and a real GP history match on an analytic model (`integration`, `importorskip('autoemulate')`) |
 | `test_emulator_training.py` | Emulator training end-to-end (`integration`, `slow`, `mpi`; the real fit is `importorskip('autoemulate')`) |
 | `test_external_simulation_helper.py`, `test_scipy_ode_example.py` | The user-supplied model type, end to end (`unit` for the contract checks; `integration`/`slow`/`mpi` for calibration, SA and local sensitivities). |
 | `test_protocol_funcs.py`, `test_unit_conversion.py`, `test_solver_info_validation.py`, `test_casadi_conditionals.py` | Unit-level (`unit`) |
