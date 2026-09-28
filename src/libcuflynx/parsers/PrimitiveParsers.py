@@ -1952,6 +1952,67 @@ ANALYSIS_OPTIONS = {
                              'emulator, which is the only gradient source an emulator has.')},
         ],
     },
+    # autoemulate's built-in HistoryMatchingWorkflow, run over an emulator trained with
+    # do_emulation. Every option is a HistoryMatchingWorkflow / run_waves argument of the
+    # same name, except model_discrepancy_frac -- see emulators/history_matching.py.
+    'history_matching': {
+        'label': 'History matching (emulator-based)',
+        'enable_flag': 'do_history_matching',
+        'options_key': 'history_matching_settings',
+        'options': [
+            {'name': 'n_waves', 'type': 'int', 'default': 5, 'required': False,
+             'description': 'Maximum number of history-matching waves.'},
+            {'name': 'n_simulations', 'type': 'int', 'default': 50, 'required': False,
+             'description': ('Truth-model simulations run per wave, drawn from the NROY '
+                             'candidates, and used to refit the emulator.')},
+            {'name': 'n_test_samples', 'type': 'int', 'default': 10000, 'required': False,
+             'description': ('Candidate parameter sets scored with the emulator per wave; the '
+                             'NROY ones are what n_simulations are drawn from.')},
+            {'name': 'max_retries', 'type': 'int', 'default': 3, 'required': False,
+             'description': ('Times a wave redraws n_test_samples candidates while trying to '
+                             'find n_simulations NROY ones before the workflow stops.')},
+            {'name': 'frac_nroy_stop', 'type': 'float', 'default': 0.9, 'required': False,
+             'description': ('Stop once the fraction of a wave\'s candidates that are NROY '
+                             'exceeds this: another wave would rule out little more.')},
+            {'name': 'threshold', 'type': 'float', 'default': 3.0, 'required': False,
+             'description': ('Implausibility cut-off: a parameter set is ruled out when its '
+                             'rank-th largest per-feature implausibility exceeds this.')},
+            {'name': 'rank', 'type': 'int', 'default': 1, 'required': False,
+             'description': ('Which largest implausibility is compared to threshold: 1 is the '
+                             'maximum over features (strictest), 2 tolerates one feature '
+                             'failing, and so on.')},
+            {'name': 'model_discrepancy_frac', 'type': 'float', 'default': 0.0,
+             'required': False,
+             'description': ('Model-discrepancy standard deviation as a fraction of each '
+                             'observed value; its square is added to the observation '
+                             'variance in the implausibility denominator.')},
+            # enum: history_matching.observation_specs dispatches on exactly these.
+            {'name': 'kde_implausibility', 'type': 'enum', 'default': 'hdr', 'required': False,
+             'choices': ['hdr', 'likelihood_ratio'],
+             'description': ('How a kernel_density_estimation data_item (judged against a '
+                             'KDE of its data_points, widened by the emulator variance) '
+                             'becomes an implausibility. "hdr": the sigma-equivalent of the '
+                             'probability of the region denser than the prediction, so '
+                             'threshold 3 means "outside the densest 99.7%" for any shape '
+                             'and a minor mode with real mass stays plausible. '
+                             '"likelihood_ratio": sqrt(2 * log(peak density / density at '
+                             'the prediction)), relative to the tallest mode.')},
+            {'name': 'scaling_factor', 'type': 'float', 'default': 0.1, 'required': False,
+             'description': ('Cloud sampling around the previous NROY points uses a Gaussian '
+                             'whose std is this fraction of the NROY range.')},
+            {'name': 'refit_emulator_on_last_wave', 'type': 'bool', 'default': True,
+             'required': False,
+             'description': 'Refit the emulator after the final wave as well.'},
+            {'name': 'refit_on_all_data', 'type': 'bool', 'default': True, 'required': False,
+             'description': ('Refit on every simulation so far (including the emulator\'s '
+                             'original training design) rather than only the latest wave.')},
+            {'name': 'random_seed', 'type': 'int', 'default': 0, 'required': False,
+             'description': 'Seed for candidate sampling, so a run is repeatable.'},
+            {'name': 'plot', 'type': 'bool', 'default': True, 'required': False,
+             'description': ('Save autoemulate\'s plots: a pair plot of each wave\'s NROY '
+                             'candidates, and each parameter\'s NROY distribution by wave.')},
+        ],
+    },
 }
 
 
@@ -2656,6 +2717,16 @@ class YamlFileParser(object):
         emulator_settings.setdefault('min_r2', 0.9)
         emulator_settings.setdefault('out_of_bounds', 'error')
         emulator_settings.setdefault('fd_rel_step', 1e-3)
+
+        # History matching over a trained emulator. Defaults come from the schema so the two
+        # cannot drift apart.
+        if 'do_history_matching' not in inp_data_dict.keys():
+            inp_data_dict['do_history_matching'] = False
+        if inp_data_dict.get('history_matching_settings') is None:
+            inp_data_dict['history_matching_settings'] = {}
+        for option in ANALYSIS_OPTIONS['history_matching']['options']:
+            inp_data_dict['history_matching_settings'].setdefault(option['name'],
+                                                                  option['default'])
 
         # Parse optimiser_options - this is the new unified way to specify options
         # Handle backwards compatibility: if ga_options or debug_ga_options is specified, merge into optimiser_options
