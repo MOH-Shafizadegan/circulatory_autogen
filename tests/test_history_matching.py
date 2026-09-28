@@ -1,0 +1,357 @@
+"""History matching over an emulator, via autoemulate's HistoryMatchingWorkflow.
+
+The unit tests pin how obs_data becomes autoemulate observations -- the part CA owns. The
+integration test runs the real workflow over a real Gaussian process against an analytic
+"truth model" whose two parameters sit ~17 decades apart (1e-9 and 1e7), the spread that
+makes the scaled-coordinate seam necessary: if any of the parameter box, the observations or
+the simulations were left unscaled, the NROY region would not contain the truth.
+"""
+import json
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from libcuflynx.emulators.emulator_bundle import EmulatorBundle
+from libcuflynx.emulators.history_matching import (hm_observations, implausibility_matrix,
+                                                   kde_implausibility, observation_specs)
+
+
+def _obs_info(means, stds, weights, cost_types=None, prob_params=None, cost_kwargs=None):
+    """A constant-only obs_info. With cost_types given it carries the per-data_item fields
+    (indexed through const_idx_to_obs_idx, here the identity) the way the parser writes them."""
+    info = {'ground_truth_const': np.asarray(means, dtype=float),
+            'std_const_vec': np.asarray(stds, dtype=float),
+            'weight_const_vec': np.asarray(weights, dtype=float)}
+    if cost_types is not None:
+        n = len(cost_types)
+        info.update({'const_idx_to_obs_idx': list(range(n)), 'cost_type': list(cost_types),
+                     'ground_truth_prob_dist_params': prob_params or [None] * n,
+                     'cost_kwargs': cost_kwargs or [{}] * n})
+    return info
+
+
+def _specs(*args, **kwargs):
+    return observation_specs(_obs_info(*args), [f'f{i}' for i in range(len(args[0]))],
+                             **kwargs)
+
+
+@pytest.mark.unit
+def test_observations_are_scaled_like_the_emulator_outputs():
+    y_scale = {'shift': [10.0, -1.0], 'span': [4.0, 0.5]}
+    specs = _specs([12.0, -0.5], [2.0, 0.1], [1, 1])
+    obs = hm_observations(specs, ['a', 'b'], y_scale)
+    assert list(obs) == ['a', 'b']
+    assert obs['a'] == pytest.approx(((12.0 - 10.0) / 4.0, 2.0 ** 2 / 4.0 ** 2))
+    assert obs['b'] == pytest.approx(((-0.5 + 1.0) / 0.5, 0.1 ** 2 / 0.5 ** 2))
+
+
+@pytest.mark.unit
+def test_gaussian_implausibility_is_the_standard_formula():
+    specs = _specs([2.0], [0.5], [1])
+    impl = implausibility_matrix(specs, [[2.0], [3.0], [4.0]], [[0.0], [0.0], [0.75]])
+    assert impl[:, 0] == pytest.approx([0.0, 2.0, 2.0])
+
+
+@pytest.mark.unit
+def test_zero_weight_items_never_rule_anything_out():
+    specs = _specs([1.0, 2.0], [0.1, 0.1], [1, 0])
+    assert [spec['kind'] for spec in specs] == ['gaussian', 'ignored']
+    impl = implausibility_matrix(specs, [[1.0, 1e6]], [[0.0, 0.0]])
+    assert impl[0, 1] == 0.0
+
+
+@pytest.mark.unit
+def test_model_discrepancy_adds_to_the_observation_variance():
+    assert _specs([10.0], [1.0], [1], model_discrepancy_frac=0.2)[0]['var'] == \
+        pytest.approx(1.0 + (0.2 * 10.0) ** 2)
+
+
+@pytest.mark.unit
+def test_zero_std_without_discrepancy_is_refused():
+    with pytest.raises(ValueError, match='std 0'):
+        _specs([1.0], [0.0], [1])
+    # ...and accepted once a discrepancy gives the denominator something to work with.
+    _specs([1.0], [0.0], [1], model_discrepancy_frac=0.1)
+
+
+@pytest.mark.unit
+def test_mismatched_feature_count_is_refused():
+    with pytest.raises(ValueError, match='retrain'):
+        observation_specs(_obs_info([1.0], [0.1], [1]), ['a', 'b'])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('cost_type, params', [
+    ('poisson_MLE', {'k': 4}),
+    ('multimodal_gaussian', {'means': [0, 1], 'stds': [0.1, 0.1], 'weights': [0.5, 0.5]}),
+])
+def test_unsupported_distribution_items_are_refused_not_silently_nan(cost_type, params):
+    """These items carry NaN value/std. Before the check, NaN reached the implausibility and
+    NaN is never below the threshold: every candidate was ruled out, with no error."""
+    info = _obs_info([np.nan], [np.nan], [1], cost_types=[cost_type], prob_params=[params])
+    with pytest.raises(ValueError, match=f"cost_type '{cost_type}'.*weight 0"):
+        observation_specs(info, ['counts'])
+    # Weight 0 is the documented way out, and is then ignored.
+    info['weight_const_vec'] = np.array([0.0])
+    assert observation_specs(info, ['counts'])[0]['kind'] == 'ignored'
+
+
+@pytest.mark.unit
+def test_missing_value_or_std_is_refused():
+    with pytest.raises(ValueError, match='value and std'):
+        _specs([np.nan], [0.1], [1])
+
+
+@pytest.mark.unit
+def test_kde_item_uses_the_costs_own_bandwidth():
+    from scipy.stats import gaussian_kde
+
+    points = np.random.default_rng(0).normal(5.0, 1.0, 50)
+    info = _obs_info([np.nan], [np.nan], [1], cost_types=['kernel_density_estimation'],
+                     prob_params=[{'data_points': points.tolist()}],
+                     cost_kwargs=[{'bandwidth': 0.3}])
+    spec = observation_specs(info, ['hr'])[0]
+    assert spec['kind'] == 'kde' and spec['method'] == 'hdr'
+    assert spec['h2'] == pytest.approx(
+        float(gaussian_kde(points, bw_method=0.3).covariance[0, 0]))
+    with pytest.raises(ValueError, match='kde_implausibility'):
+        observation_specs(info, ['hr'], kde_method='nonsense')
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('method', ['hdr', 'likelihood_ratio'])
+def test_kde_of_one_point_is_the_standard_implausibility(method):
+    """One kernel of variance h2 is N(x, h2): both rules must give |x - mu| / sqrt(h2 + var)."""
+    mu = np.array([2.0, 2.5, 3.0, 3.5, 5.0, 8.0])
+    var = np.array([0.0, 0.25, 0.5, 0.0, 1.0, 0.0])
+    exact = np.abs(mu - 2.0) / np.sqrt(0.25 + var)
+    assert kde_implausibility(mu, var, [2.0], 0.25, method) == \
+        pytest.approx(exact, rel=0.02, abs=0.02)
+
+
+@pytest.mark.unit
+def test_hdr_keeps_a_minor_mode_and_rules_out_the_gap():
+    from scipy.stats import gaussian_kde
+
+    rng = np.random.default_rng(0)
+    points = np.r_[rng.normal(0.0, 0.1, 700), rng.normal(2.0, 0.1, 300)]
+    h2 = float(gaussian_kde(points).covariance[0, 0])
+    major, minor, gap, far = kde_implausibility([0.0, 2.0, 1.0, 4.0], 0.0, points, h2, 'hdr')
+    assert major < 0.5 and minor < 1.5          # 30% of the data: plausible
+    assert gap > 3.0 and far > 3.0              # between and beyond the modes: not
+    # The data's mean sits in the gap -- a mean/std treatment would call it the best fit.
+    assert np.mean(points) == pytest.approx(0.6, abs=0.05)
+
+
+@pytest.mark.unit
+def test_emulator_uncertainty_widens_a_kde_rather_than_ruling_out():
+    points = np.random.default_rng(1).normal(0.0, 0.1, 200)
+    sure, unsure = kde_implausibility([1.0, 1.0], [0.0, 1.0], points, 0.001)
+    assert sure > 3.0 > unsure
+
+
+# ---------------------------------------------------------------------- end to end
+
+MINS = np.array([1e-9, 1e7])
+MAXS = np.array([5e-9, 1e8])
+TRUTH = np.array([2e-9, 5e7])
+
+
+def _features(theta):
+    a, b = theta[:, 0] * 1e9, theta[:, 1] * 1e-8
+    return np.column_stack([a, a * b])
+
+
+class _StubTrainer:
+    """The slice of EmulatorTrainer history matching uses, over an analytic model."""
+
+    def __init__(self, output_dir):
+        y_true = _features(TRUTH[None, :])[0]
+        self.pid = SimpleNamespace(
+            param_id_info={'param_mins': MINS, 'param_maxs': MAXS},
+            obs_info=_obs_info(y_true, [0.1, 0.1], [1, 1]),
+            protocol_info={}, model_path=None)
+        self._output_dir = output_dir
+        print(f"StubTrainer output_dir {output_dir}")
+        self.n_evaluated = 0
+
+    def evaluate(self, theta):
+        self.n_evaluated += len(theta)
+        return np.asarray(theta, dtype=float), _features(np.asarray(theta, dtype=float))
+
+    def output_directory(self):
+        return self._output_dir
+
+
+def _bundle(model_name='GaussianProcessRBF', n=80):
+    """A bundle around an emulator fitted the way CA fits one: through AutoEmulate, on the
+    scaled design. 80 points and n_iter=3 give a GP whose variance is honest about its error
+    here; with fewer tuning iterations it is uncertain enough to rule out nothing, and with
+    more it can come out overconfident -- which would rule out the truth.
+    """
+    import torch
+    from libcuflynx.emulators.emulator_trainer import _load_autoemulate
+
+    rng = np.random.default_rng(0)
+    x = MINS + rng.random((n, 2)) * (MAXS - MINS)
+    y = _features(x)
+    x_scale, y_scale = EmulatorBundle.make_scale(x), EmulatorBundle.make_scale(y)
+    meta = {'param_entry_labels': ['aortic_root/C', 'aortic_root/R'], 'param_mins': MINS.tolist(),
+            'param_maxs': MAXS.tolist(), 'param_names': [['C'], ['R']],
+            'feature_labels': ['a', 'product'], 'feature_r2': [1.0, 1.0],
+            'x_scale': x_scale, 'y_scale': y_scale, 'model_name': model_name,
+            'fingerprint': 'stub'}
+    bundle = EmulatorBundle(None, meta, x_train=x, y_train=y)
+    emulation = _load_autoemulate()(
+        torch.as_tensor(bundle.scale_x(x), dtype=torch.float32),
+        torch.as_tensor(bundle.scale_y(y), dtype=torch.float32),
+        models=[model_name], n_iter=3, n_splits=2, random_seed=0)
+    bundle.model = emulation.best_result().model
+    return bundle
+
+
+@pytest.mark.integration
+def test_history_matching_narrows_the_box_around_the_truth(tmp_path):
+    pytest.importorskip('autoemulate')
+    from libcuflynx.emulators.history_matching import (nroy_theta, run_history_matching,
+                                                       save_results)
+
+    trainer = _StubTrainer(str(tmp_path))
+    bundle = _bundle()
+    settings = {'n_waves': 3, 'n_simulations': 15, 'n_test_samples': 2000,
+                'frac_nroy_stop': 0.95, 'random_seed': 0}
+    import torch
+    truth_scaled = torch.as_tensor(bundle.scale_x(TRUTH[None, :]), dtype=torch.float32)
+    _, var_before = bundle.model.predict_mean_and_variance(truth_scaled)
+    workflow = run_history_matching(trainer, bundle, settings, comm=None)
+    _, var_after = workflow.emulator.predict_mean_and_variance(truth_scaled)
+    # The waves' simulations were used: the refitted emulator is surer at the truth.
+    assert torch.all(var_after < var_before), (var_before, var_after)
+
+    assert workflow.wave_results, 'no wave completed'
+    assert trainer.n_evaluated > 0, 'the truth model was never simulated'
+    nroy = nroy_theta(workflow, bundle)
+    assert len(nroy) > 0
+    lo, hi = nroy.min(axis=0), nroy.max(axis=0)
+    # The truth survives, and the plausible box is a real narrowing of the prior one.
+    assert np.all(lo <= TRUTH) and np.all(TRUTH <= hi), (lo, hi)
+    assert np.all((hi - lo) < 0.8 * (MAXS - MINS)), (lo, hi)
+
+    # A params_for_id file with one row per entry is narrowed to the NROY box.
+    params_csv = tmp_path / 'demo_params_for_id.csv'
+    params_csv.write_text('vessel_name, param_name, param_type, min, max, name_for_plotting\n'
+                          'aortic_root, C, const, 1e-9, 5e-9, C\n'
+                          'aortic_root, R, const, 1e7, 1e8, R\n')
+    out = tmp_path / 'history_matching'
+    summary = save_results(workflow, bundle, trainer, settings, str(out),
+                           params_for_id_path=str(params_csv))
+    scaled_before = [test_x.clone() for test_x, _ in workflow.wave_results]
+    for name in ('summary.json', 'waves.npz', 'simulations.npz', 'nroy_samples.csv',
+                 'nroy_bounds.csv', 'demo_params_for_id_nroy.csv',
+                 # autoemulate's plots; the '/' in a CA label must not become a path.
+                 'wave1_nroy.png', 'aortic_root.C_wave_evolution.png',
+                 'aortic_root.R_wave_evolution.png'):
+        assert (out / name).is_file(), name
+    assert json.loads((out / 'summary.json').read_text())['waves'] == summary['waves']
+    assert len(summary['plots']) == len(workflow.wave_results) + 2
+    # Plotting drew from a model-unit copy; the workflow's own candidates stay scaled.
+    for before, (after, _) in zip(scaled_before, workflow.wave_results):
+        assert torch.equal(before, after)
+    assert not list(tmp_path.glob('*_wave_evolution.png')), 'a plot escaped output_dir'
+    import pandas as pd
+    narrowed = pd.read_csv(out / 'demo_params_for_id_nroy.csv')
+    assert np.allclose(narrowed['min'], lo) and np.allclose(narrowed['max'], hi)
+    # Every simulation is kept in model units, the emulator's own design included.
+    with np.load(out / 'simulations.npz') as sims:
+        assert len(sims['theta']) == len(bundle.x_train) + trainer.n_evaluated
+        assert np.allclose(sims['features'], _features(sims['theta']), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.integration
+def test_an_emulator_without_variance_is_refused(tmp_path, monkeypatch):
+    pytest.importorskip('autoemulate')
+    from libcuflynx.emulators import history_matching
+
+    bundle = _bundle('RandomForest')
+    monkeypatch.setattr(history_matching.EmulatorBundle, 'load',
+                        classmethod(lambda cls, directory: bundle))
+    monkeypatch.setattr(EmulatorBundle, 'check_matches', lambda self, *a, **k: None)
+    monkeypatch.setattr(history_matching, 'fingerprint', lambda *a, **k: 'stub')
+    monkeypatch.setattr(history_matching, '_param_labels', lambda pid: ['aortic_root/C', 'aortic_root/R'])
+    trainer = _StubTrainer(str(tmp_path))
+    trainer.feature_labels = ['a', 'product']
+    with pytest.raises(ValueError, match='predicts a variance'):
+        history_matching.load_bundle_for(trainer)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('method', ['hdr', 'likelihood_ratio'])
+def test_history_matching_with_a_kde_data_item(tmp_path, method):
+    """Feature ``a`` known only as measurements (a kernel_density_estimation item) and the
+    product as value/std: both rules run inside the real workflow, the truth survives and C
+    -- which ``a`` pins -- narrows."""
+    pytest.importorskip('autoemulate')
+    from libcuflynx.emulators.history_matching import nroy_theta, run_history_matching
+
+    trainer = _StubTrainer(str(tmp_path))
+    y_true = _features(TRUTH[None, :])[0]
+    points = np.random.default_rng(3).normal(y_true[0], 0.1, 100)
+    trainer.pid.obs_info = _obs_info(
+        [np.nan, y_true[1]], [np.nan, 0.1], [1, 1],
+        cost_types=['kernel_density_estimation', 'gaussian_MLE'],
+        prob_params=[{'data_points': points.tolist()}, None])
+    bundle = _bundle()
+    workflow = run_history_matching(
+        trainer, bundle, {'n_waves': 2, 'n_simulations': 15, 'n_test_samples': 2000,
+                          'frac_nroy_stop': 0.99, 'kde_implausibility': method}, comm=None)
+
+    assert workflow.wave_results
+    first_impl = workflow.wave_results[0][1]
+    assert torch_isfinite_all(first_impl), 'a KDE item produced NaN implausibility'
+    nroy = nroy_theta(workflow, bundle)
+    lo, hi = nroy.min(axis=0), nroy.max(axis=0)
+    assert np.all(lo <= TRUTH) and np.all(TRUTH <= hi), (lo, hi)
+    assert (hi[0] - lo[0]) < 0.5 * (MAXS[0] - MINS[0]), (lo, hi)
+
+
+def torch_isfinite_all(tensor):
+    import torch
+    return bool(torch.isfinite(tensor).all())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('fixture', ['Simple_ODE_Benchmark_KDE_obs_data.json',
+                                     'Simple_ODE_Benchmark_bimodal_obs_data.json'])
+def test_kde_items_from_the_real_parser(tmp_path, fixture):
+    """The per-data_item fields are indexed by data_item and the constants by const index;
+    this pins that observation_specs reads the parser's obs_info through the same map."""
+    from libcuflynx.param_id.paramID import emulated_feature_labels
+    from libcuflynx.parsers.PrimitiveParsers import ObsAndParamDataParser
+
+    path = os.path.join(os.path.dirname(__file__), 'test_inputs', fixture)
+    parser = ObsAndParamDataParser()
+    parsed = parser.parse_obs_data_json(param_id_obs_path=path, pre_time=0.0, sim_time=1.0,
+                                        model_type='cellml')
+    obs_info = parser.process_obs_info(gt_df=parsed['gt_df'], output_dir=str(tmp_path),
+                                       dt=0.01)
+    with open(path) as file:
+        items = json.load(file)['data_items']
+
+    specs = observation_specs(obs_info, emulated_feature_labels(obs_info))
+    assert [spec['kind'] for spec in specs] == ['kde'] * len(items)
+    for spec, item in zip(specs, items):
+        assert np.allclose(spec['data_points'], item['prob_dist_params']['data_points'])
+    from scipy.stats import gaussian_kde
+    # At each KDE's densest data point: plausible, and finite (not the NaN it used to be).
+    modes = [s['data_points'][np.argmax(gaussian_kde(s['data_points'])(s['data_points']))]
+             for s in specs]
+    impl = implausibility_matrix(specs, np.array([modes]), np.zeros((1, len(specs))))
+    assert np.all(np.isfinite(impl)) and np.all(impl < 1.0)
+    if 'bimodal' in fixture:
+        # The median of two separated modes lies in the gap between them. A value/std
+        # treatment would call it the best fit; the HDR rule rules it out.
+        medians = [np.median(s['data_points']) for s in specs]
+        impl = implausibility_matrix(specs, np.array([medians]), np.zeros((1, len(specs))))
+        assert np.any(impl > 3.0), impl
