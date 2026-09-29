@@ -574,14 +574,17 @@ def test_analysis_options_schema_well_formed():
     assert names('emulation') == {
         'emulator_dir', 'model_serialiser', 'models', 'num_train_samples', 'reuse_samples',
         'sample_type', 'num_stages', 'frac_per_stage', 'method_per_stage', 'weight_per_stage',
-        'log_scale_params', 'random_seed', 'test_fraction', 'n_splits', 'n_iter', 'min_r2',
+        'feature_bounds', 'log_scale_params', 'random_seed', 'test_fraction', 'n_splits',
+        'n_iter', 'min_r2',
         'out_of_bounds', 'fd_rel_step'}
     # Each is a HistoryMatchingWorkflow / run_waves argument, bar model_discrepancy_frac,
-    # kde_implausibility (how a KDE data_item is judged) and plot.
+    # kde_implausibility (how a KDE data_item is judged), validation_fraction and
+    # save_refitted_emulator (scoring and saving the refit) and plot.
     assert names('history_matching') == {
         'n_waves', 'n_simulations', 'n_test_samples', 'max_retries', 'frac_nroy_stop',
         'threshold', 'rank', 'model_discrepancy_frac', 'kde_implausibility', 'scaling_factor',
-        'refit_emulator_on_last_wave', 'refit_on_all_data', 'random_seed', 'plot'}
+        'refit_emulator_on_last_wave', 'refit_on_all_data', 'random_seed',
+        'validation_fraction', 'save_refitted_emulator', 'plot'}
     assert analysis_options('not_a_mode') == []
     # the enabling flags match the documented user_inputs feature flags
     assert {m['enable_flag'] for m in ANALYSIS_OPTIONS.values()} == {

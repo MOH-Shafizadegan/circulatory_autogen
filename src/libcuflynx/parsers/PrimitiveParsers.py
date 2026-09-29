@@ -1923,6 +1923,18 @@ ANALYSIS_OPTIONS = {
                              'above 1 raises them to that power, concentrating harder on '
                              'the worst regions and covering fewer of them. Ignored by the '
                              'space-filling methods, which have no scores.')},
+            # dict: {data_item_name: [min, max]}, null for an open side. Validated against the
+            # emulated features by emulator_trainer.parse_feature_bounds.
+            {'name': 'feature_bounds', 'type': 'dict', 'default': None, 'required': False,
+             'description': ('Valid range per feature, {data_item_name: [min, max]} (null for '
+                             'an open side): training runs with any feature outside its range '
+                             'are left out of the fit and its held-out split -- for runs a '
+                             'numerical artefact has corrupted, e.g. a heart rate doubled by '
+                             'a mis-detected peak. They stay in training_data.npz, so '
+                             'reuse_samples can re-filter without simulating again, and '
+                             'history matching applies the same bounds to its runs. Base the '
+                             'range on what is physically possible, not on the observed '
+                             'data.')},
             {'name': 'log_scale_params', 'type': 'bool', 'default': False, 'required': False,
              'description': ('Space the design logarithmically in each parameter. Worth setting '
                              'when a bound spans decades; requires every min to be positive.')},
@@ -2008,6 +2020,19 @@ ANALYSIS_OPTIONS = {
                              'original training design) rather than only the latest wave.')},
             {'name': 'random_seed', 'type': 'int', 'default': 0, 'required': False,
              'description': 'Seed for candidate sampling, so a run is repeatable.'},
+            {'name': 'validation_fraction', 'type': 'float', 'default': 0.2,
+             'required': False,
+             'description': ('Fraction of each wave\'s simulations held out of the refit and '
+                             'used to score the original and the refitted emulator on the '
+                             'same NROY runs (per wave and pooled, in summary.json). 0 '
+                             'disables the check, and leaves a saved refitted emulator '
+                             'unvalidated.')},
+            {'name': 'save_refitted_emulator', 'type': 'bool', 'default': True,
+             'required': False,
+             'description': ('Save the emulator as the waves left it to '
+                             'history_matching/refitted_emulator, as a normal bundle whose '
+                             'box is the NROY box: use it with the narrowed params_for_id '
+                             'file and emulator_dir pointing there.')},
             {'name': 'plot', 'type': 'bool', 'default': True, 'required': False,
              'description': ('Save autoemulate\'s plots: a pair plot of each wave\'s NROY '
                              'candidates, and each parameter\'s NROY distribution by wave.')},
@@ -2710,6 +2735,7 @@ class YamlFileParser(object):
         emulator_settings.setdefault('method_per_stage', None)
         emulator_settings.setdefault('weight_per_stage', None)
         emulator_settings.setdefault('log_scale_params', False)
+        emulator_settings.setdefault('feature_bounds', None)
         emulator_settings.setdefault('random_seed', 0)
         emulator_settings.setdefault('test_fraction', 0.2)
         emulator_settings.setdefault('n_splits', 5)

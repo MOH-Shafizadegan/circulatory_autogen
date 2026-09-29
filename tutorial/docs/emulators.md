@@ -133,6 +133,48 @@ The saved directory contains:
 | `training_data.npz` | the design and its simulated targets, so it can be refitted or extended without re-simulating |
 | `emulator_validation.npz` | the held-out points: `theta`, the simulator's `y_true` and the emulator's `y_pred`, in real units |
 
+### Leaving corrupted runs out of the fit: `feature_bounds`
+
+Sometimes a few training runs give a feature value that cannot be right. A typical cause is
+an artefact in the feature's computation, such as a heart rate of 136 bpm where the rest sit
+at 64–75, because a dicrotic notch was counted as a second beat. Even a few such runs pull a
+Gaussian process towards them and spoil its predictions for the normal runs: in a parity plot,
+predictions spread vertically where the true values are nearly constant.
+
+Give each affected feature its **valid range**, and runs outside it are left out of the fit:
+
+```yaml
+emulator_settings:
+  feature_bounds:                   # {data_item_name: [min, max]}, null for an open side
+    mean_heart_rate_bpm: [30, 120]
+    systolic_pressure: [null, 250]
+```
+
+* A run is dropped if **any** bounded feature is outside its range. The emulator predicts all
+  features together, so whole runs are dropped, and they are left out of the held-out test
+  split too.
+* Training prints how many runs were dropped and by which feature. The emulator metadata
+  records it under `design` (`num_out_of_feature_bounds`, `out_of_feature_bounds_by_feature`,
+  `feature_bounds`).
+* The dropped runs **stay in `training_data.npz`**. So `reuse_samples: true` can re-fit with
+  different bounds without running the simulations again.
+* An unknown data item name is refused **before** any simulation runs. Bounds that leave
+  fewer than 3 runs are refused too.
+* History matching applies the same bounds (read from the emulator's saved settings) to the
+  original design and to every wave's new runs, so a refit never takes back a dropped run.
+
+!!! warning "Bound by what is possible, not by what you expect"
+    Set the range from physiology or physics (a heart rate cannot be 300 bpm here), **not**
+    from the observed data or from where most runs happen to fall. Dropping genuine but
+    extreme responses teaches the emulator that they don't exist, and it will then be
+    confidently wrong exactly there. If many runs fall outside the range, the model is
+    probably doing something real that needs understanding, not filtering.
+
+It is better still to fix the cause where you can. A feature computation that can go wrong
+can return `NaN` for a run it cannot trust, and such runs are already dropped as failed
+simulations, with no bounds needed. That also protects calibration and MCMC, which use the
+same feature.
+
 ### Trying another emulator without re-running the simulations
 
 Training is two costs: the `num_train_samples` runs of your model — minutes to hours, and the
@@ -291,6 +333,8 @@ the autoemulate argument of the same name.
 | `refit_emulator_on_last_wave` | true | refit after the final wave too |
 | `refit_on_all_data` | true | refit on every simulation so far (including the original training design), not just the latest wave |
 | `random_seed` | 0 | makes candidate sampling repeatable |
+| `validation_fraction` | 0.2 | share of each wave's simulations held out of the refit, to score it (see below) |
+| `save_refitted_emulator` | true | save the refitted emulator as a bundle valid on the NROY box |
 | `plot` | true | save the plots below |
 
 Some details:
@@ -356,14 +400,22 @@ Written to `<emulator_dir>/history_matching/`:
 
 | File | What it is |
 |---|---|
-| `summary.json` | settings, why it stopped, NROY count and fraction per wave, list of plots |
+| `summary.json` | settings, why it stopped, NROY count and fraction per wave, the held-out validation, list of plots |
 | `waves.npz` | per wave: every candidate θ (model units), its per-feature implausibility and the NROY mask |
-| `simulations.npz` | every real-solver run (θ and features), the emulator's original design included |
+| `simulations.npz` | every real-solver run: `theta`/`features` the emulator was fitted on (its original design included), `validation_theta`/`validation_features` the held-out runs |
 | `nroy_samples.csv` | the last wave's NROY candidates |
 | `nroy_bounds.csv` | original and NROY min/max for each `params_for_id` entry |
+| `refitted_emulator/` | the emulator as the waves left it, as a normal emulator bundle whose box is the NROY box (see below) |
 | `<params_for_id>_nroy.csv` | a copy of your params_for_id file with `min`/`max` narrowed to the NROY box |
 | `wave<N>_nroy.png` | autoemulate's `plot_run`: pair plot of wave *N*'s NROY candidates, coloured by implausibility |
-| `<param>_wave_evolution.png` | that parameter's NROY distribution per wave, as a violin with a box plot overlaid (autoemulate's `plot_wave_evolution` layout, plus the violin so a multimodal or skewed NROY set is visible) |
+| `<param>_wave_evolution.png` | that parameter's NROY distribution per wave, as a violin with a box plot overlaid (autoemulate's `plot_wave_evolution` layout, plus the violin so a multimodal or skewed NROY set is visible), next to its **prior** from params_for_id |
+
+In the wave-evolution plots, the first column, **Prior (uniform / normal / exponential)**, is
+the parameter's prior from params_for_id. It is the same prior calibration and MCMC use,
+including its `prior_*` values and truncation to [min, max]. The prior is a formula, not a set
+of samples, so it is drawn from that formula: the violin is the density itself and the box shows
+its exact quartiles. Comparing it with the waves shows how far the data, rather than the prior,
+has narrowed or shifted each parameter.
 
 Plots use model units and the `params_for_id` ranges as axis limits. A `/` in a parameter label
 becomes `.` in filenames (`aortic_root/C` → `aortic_root.C_wave_evolution.png`).
@@ -371,6 +423,49 @@ becomes `.` in filenames (`aortic_root/C` → `aortic_root.C_wave_evolution.png`
 The narrowed params_for_id file is the hand-off to the next step. Point `params_for_id_file` at
 it and retrain the emulator inside the smaller box (usually a big jump in R²), or run
 calibration/MCMC there.
+
+### Does the emulator get better? Held-out validation and the refitted emulator
+
+Each wave refits the emulator on new simulations in the plausible region, so it should get
+better there. To measure this, `validation_fraction` (default 0.2) of each wave's simulations
+are **held out of the refit**. After every wave, both the original and the refitted emulator
+are scored on those same held-out runs, and at the end on all of them pooled:
+
+```
+[history matching] held-out R2 on 6 NROY run(s), original -> refitted emulator:
+      0.9749 ->   0.9946   a
+      0.9717 ->   0.9987   product
+```
+
+`summary.json` → `validation` holds the per-wave and pooled R² and RMSE for both. Reading them:
+
+* The held-out runs are **NROY points**. They measure the emulator where history matching
+  cares about it, and say nothing about the ruled-out rest of the box, where the refit can be
+  worse. That is fine, since those regions are already ruled out.
+* R² there is relative to how much the features vary *inside* the NROY region, which is small.
+  That makes it a stricter test than the box-wide R² from training, so compare original with
+  refitted on these numbers, not with the training R².
+* The original emulator's own held-out points are not reused for this. They are part of its
+  saved design, which goes into the refit.
+
+With `save_refitted_emulator` (default on), the refitted emulator is written to
+`history_matching/refitted_emulator/` as a **normal emulator bundle**:
+
+* its box is the **NROY box**, so `out_of_bounds` refuses it outside the region it was
+  refitted for;
+* its `feature_r2` is the pooled held-out score, so `min_r2` checks the refit, not the
+  original training. With `validation_fraction: 0` it is NaN and `min_r2` refuses it: an
+  unvalidated emulator does not pass for a validated one;
+* its fingerprint matches the narrowed params_for_id file written next to it.
+
+To run calibration, sensitivity analysis or UQ on it:
+
+```yaml
+params_for_id_file: <path>/history_matching/<prefix>_params_for_id_nroy.csv
+use_emulator: true
+emulator_settings:
+  emulator_dir: <path>/history_matching/refitted_emulator
+```
 
 ### What to watch
 

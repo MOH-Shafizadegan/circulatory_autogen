@@ -5,6 +5,17 @@ next release; add to that section as you land a change.
 
 ## Unreleased
 
+### Added — `emulator_settings.feature_bounds`: leave corrupted runs out of the fit
+
+`feature_bounds: {data_item_name: [min, max]}` (null for an open side) leaves every training run
+with a feature outside its range out of the emulator fit and its held-out split, for runs a
+numerical or feature-computation artefact has corrupted (e.g. a heart rate doubled by a
+mis-detected peak), which otherwise pull a Gaussian process off the normal runs. The dropped runs
+stay in `training_data.npz`, so `reuse_samples` can re-filter without simulating again; what was
+dropped, and by which feature, is printed and recorded in the metadata's `design` block. Unknown
+feature names are refused before any simulation, and bounds that leave fewer than 3 runs are
+refused. History matching applies the same bounds to the seed design and to every wave's runs.
+
 ### Added — history matching over an emulator (`cuflynx-history-matching`)
 
 autoemulate's built-in `HistoryMatchingWorkflow` now runs against a CA emulator. Train one
@@ -22,9 +33,19 @@ Zero-weight data_items are carried but never rule anything out. Results go to
 simulation, the final NROY samples and bounds, and a copy of the params_for_id file narrowed
 to the NROY box, plus autoemulate's own plots (`plot_run` pair plots of each wave's NROY
 candidates, and per parameter the NROY distribution by wave as a violin with a box plot
-overlaid, in autoemulate's `plot_wave_evolution` layout; all drawn in model units; `plot: false` skips
+overlaid, in autoemulate's `plot_wave_evolution` layout, next to the parameter's params_for_id
+prior (drawn from its formula: the density as the violin, exact quartiles as the box); all
+drawn in model units; `plot: false` skips
 them). `do_history_matching` also gates a stage in `cuflynx-generate-pipeline`
 bundles.
+
+**Held-out validation and the refitted emulator.** `validation_fraction` (default 0.2) of
+each wave's simulations is held out of the refit. After each wave, and pooled at the end, the
+original and the refitted emulator are scored (R², RMSE) on those same NROY runs; the scores are
+printed and saved in `summary.json`. With `save_refitted_emulator` (default on), the refitted
+emulator is saved to `history_matching/refitted_emulator/` as a normal bundle. Its box is the NROY
+box, its `feature_r2` is the held-out score (NaN, and so refused by `min_r2`, without held-out
+runs), and its fingerprint matches the narrowed params_for_id, so `use_emulator` runs can use it.
 
 **Non-Gaussian observations.** A `kernel_density_estimation` data item (ground truth given as
 `data_points`) is judged against a KDE of those points, built with the cost's own bandwidth,

@@ -170,7 +170,8 @@ class _StubTrainer:
     def __init__(self, output_dir):
         y_true = _features(TRUTH[None, :])[0]
         self.pid = SimpleNamespace(
-            param_id_info={'param_mins': MINS, 'param_maxs': MAXS},
+            param_id_info={'param_mins': MINS, 'param_maxs': MAXS,
+                           'param_names': [['aortic_root/C'], ['aortic_root/R']]},
             obs_info=_obs_info(y_true, [0.1, 0.1], [1, 1]),
             protocol_info={}, model_path=None)
         self._output_dir = output_dir
@@ -265,8 +266,38 @@ def test_history_matching_narrows_the_box_around_the_truth(tmp_path):
     assert np.allclose(narrowed['min'], lo) and np.allclose(narrowed['max'], hi)
     # Every simulation is kept in model units, the emulator's own design included.
     with np.load(out / 'simulations.npz') as sims:
-        assert len(sims['theta']) == len(bundle.x_train) + trainer.n_evaluated
-        assert np.allclose(sims['features'], _features(sims['theta']), rtol=1e-4, atol=1e-4)
+        # Fitted-on plus held-out: every run, the emulator's own design included.
+        assert (len(sims['theta']) + len(sims['validation_theta'])
+                == len(bundle.x_train) + trainer.n_evaluated)
+        n_held_out = len(sims['validation_theta'])
+        assert n_held_out > 0
+        for theta, features in ((sims['theta'], sims['features']),
+                                (sims['validation_theta'], sims['validation_features'])):
+            assert np.allclose(features, _features(theta), rtol=1e-4, atol=1e-4)
+
+    # Held-out validation: both emulators scored on the same NROY runs, per wave and pooled.
+    validation = summary['validation']
+    assert len(validation['per_wave']) == len(workflow.wave_results)
+    pooled = validation['pooled']
+    assert pooled['n_held_out'] == n_held_out
+    for key in ('r2_original', 'r2_refitted', 'rmse_original', 'rmse_refitted'):
+        assert len(pooled[key]) == 2 and np.all(np.isfinite(pooled[key])), key
+    # The refit was trained where these points are; it should not be worse there.
+    assert np.all(np.asarray(pooled['rmse_refitted']) <= np.asarray(pooled['rmse_original']))
+
+    # The refitted emulator is a normal bundle: valid on the NROY box, validated on the
+    # held-out runs, and matching a run whose params_for_id is the narrowed file.
+    from libcuflynx.emulators.emulator_bundle import fingerprint
+    refitted = EmulatorBundle.load(summary['refitted_emulator_dir'])
+    assert np.allclose(refitted.param_mins, lo) and np.allclose(refitted.param_maxs, hi)
+    assert refitted.meta['feature_r2'] == pytest.approx(pooled['r2_refitted'])
+    assert refitted.meta['design']['source'] == 'history_matching'
+    narrowed_info = dict(trainer.pid.param_id_info, param_mins=lo, param_maxs=hi)
+    refitted.check_matches(fingerprint(narrowed_info, trainer.pid.obs_info,
+                                       trainer.pid.protocol_info, trainer.pid.model_path))
+    assert refitted.meta['x_scale'] == bundle.meta['x_scale']      # refitted in these coords
+    prediction = refitted.predict(TRUTH[None, :])
+    assert np.allclose(prediction, _features(TRUTH[None, :]), rtol=0.05)
 
 
 @pytest.mark.integration
@@ -355,3 +386,76 @@ def test_kde_items_from_the_real_parser(tmp_path, fixture):
         medians = [np.median(s['data_points']) for s in specs]
         impl = implausibility_matrix(specs, np.array([medians]), np.zeros((1, len(specs))))
         assert np.any(impl > 3.0), impl
+
+
+@pytest.mark.unit
+def test_prior_box_stats_are_the_exact_quantiles():
+    from scipy.stats import norm, truncnorm
+    from libcuflynx.emulators.history_matching import prior_box_stats
+
+    grid = np.linspace(1.0, 5.0, 1001)
+    uniform = prior_box_stats(grid, np.full_like(grid, 0.25))
+    assert (uniform['q1'], uniform['med'], uniform['q3']) == pytest.approx((2.0, 3.0, 4.0))
+    # Whiskers clipped to the support: nothing lies beyond [min, max].
+    assert (uniform['whislo'], uniform['whishi']) == pytest.approx((1.0, 5.0))
+
+    # A normal truncated to the box, off-centre so the truncation shows in the quartiles.
+    a, b = (1.0 - 3.5) / 1.0, (5.0 - 3.5) / 1.0
+    stats = prior_box_stats(grid, norm.pdf(grid, 3.5, 1.0))
+    expected = truncnorm.ppf([0.25, 0.5, 0.75], a, b, loc=3.5, scale=1.0)
+    assert (stats['q1'], stats['med'], stats['q3']) == pytest.approx(expected, abs=1e-3)
+
+
+@pytest.mark.unit
+def test_prior_densities_come_from_the_engines_own_log_prior():
+    from scipy.stats import truncnorm
+    from libcuflynx.emulators.history_matching import prior_densities
+
+    mins, maxs = np.array([0.0, 10.0]), np.array([1.0, 20.0])
+
+    def lnprior(values):
+        if np.any(values < mins) or np.any(values > maxs):
+            return -np.inf
+        return -0.5 * ((values[1] - 12.0) / 2.0) ** 2         # normal on the second only
+
+    pid = SimpleNamespace(param_id_info={'param_mins': mins, 'param_maxs': maxs,
+                                         'param_prior_types': ['uniform', 'normal']},
+                          get_lnprior_from_params=lnprior)
+    flat, normal = prior_densities(pid)
+    assert flat['type'] == 'uniform' and normal['type'] == 'normal'
+    assert np.allclose(flat['pdf'], 1.0)                    # normalised on [0, 1]
+    expected = truncnorm.pdf(normal['grid'], (10 - 12) / 2, (20 - 12) / 2, loc=12, scale=2)
+    assert np.allclose(normal['pdf'], expected, rtol=1e-3)
+    # An engine with no log prior (built by hand) falls back to CA's default: uniform.
+    bare = prior_densities(SimpleNamespace(param_id_info={'param_mins': mins,
+                                                          'param_maxs': maxs}))
+    assert [p['type'] for p in bare] == ['uniform', 'uniform']
+    assert np.allclose(bare[1]['pdf'], 0.1)
+
+
+@pytest.mark.integration
+def test_history_matching_applies_the_emulators_feature_bounds(tmp_path):
+    """The bounds the emulator was trained with (its saved settings) filter the seed design
+    and every wave's runs, so no refit takes back a run the fit was made without."""
+    pytest.importorskip('autoemulate')
+    import torch
+    from libcuflynx.emulators.history_matching import make_simulator, run_history_matching
+
+    trainer = _StubTrainer(str(tmp_path))
+    bundle = _bundle()
+    bundle.meta['settings'] = {'feature_bounds': {'a': [None, 4.0]}}     # a = C * 1e9
+    assert np.any(bundle.y_train[:, 0] > 4.0), 'the design should have runs to drop'
+
+    workflow = run_history_matching(
+        trainer, bundle, {'n_waves': 1, 'n_simulations': 10, 'n_test_samples': 1000,
+                          'validation_fraction': 0.0}, comm=None)
+    fitted_a = bundle.unscale_y(workflow.train_y.detach().cpu().numpy())[:, 0]
+    assert np.all(fitted_a <= 4.0 + 1e-6)
+
+    # Directly: a batch straddling the bound comes back with the out-of-bound runs removed.
+    simulator = make_simulator(trainer, bundle, feature_bounds={'a': (None, 4.0)})
+    theta = np.array([[2e-9, 5e7], [4.5e-9, 5e7], [3e-9, 2e7]])
+    y, x = simulator.forward_batch(torch.as_tensor(bundle.scale_x(theta),
+                                                   dtype=torch.float32))
+    assert len(y) == 2 and simulator.n_out_of_feature_bounds == 1
+    assert np.allclose(bundle.unscale_y(y.numpy())[:, 0], [2.0, 3.0], rtol=1e-4)

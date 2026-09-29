@@ -37,7 +37,8 @@ import os
 import numpy as np
 
 from libcuflynx.emulators.emulator_bundle import EmulatorBundle, fingerprint
-from libcuflynx.emulators.emulator_trainer import _param_labels
+from libcuflynx.emulators.emulator_trainer import (_param_labels, feature_bounds_mask,
+                                                   parse_feature_bounds)
 
 #: Where the results go, beside the emulator the run started from.
 HISTORY_MATCHING_SUBDIR = 'history_matching'
@@ -277,7 +278,77 @@ def _workflow_class():
             impl = implausibility_matrix(self.ca_specs, means, variances)
             return torch.as_tensor(impl, dtype=torch.float32, device=pred_means.device)
 
+        def simulate(self, x):
+            """autoemulate's simulate, holding ``validation_fraction`` of each wave out.
+
+            The held-out runs are never added to the training data, so they can score the
+            refitted emulator honestly; they are real simulations at NROY points, which is
+            exactly the region the refit is meant to improve.
+            """
+            y, x = self.simulator.forward_batch(x)
+            y, x = y.to(self.device), x.to(self.device)
+            n_hold = int(round(self.ca_validation_fraction * len(x)))
+            n_hold = min(n_hold, len(x) - 2)          # keep something to refit on
+            held = np.zeros(len(x), dtype=bool)
+            if n_hold > 0:
+                held[self.ca_rng.permutation(len(x))[:n_hold]] = True
+            keep = torch.as_tensor(~held, device=self.device)
+            self.ca_pending_validation = (x[~keep], y[~keep])
+            self.train_y = torch.cat([self.train_y, y[keep]], dim=0)
+            self.train_x = torch.cat([self.train_x, x[keep]], dim=0)
+            return x[keep], y[keep]
+
+        def run(self, *args, **kwargs):
+            """One wave, then both emulators scored on that wave's held-out runs."""
+            self.ca_pending_validation = None
+            result = super().run(*args, **kwargs)
+            pending = self.ca_pending_validation
+            if pending is not None and len(pending[0]):
+                self.ca_validation.append(pending)
+                self.ca_wave_scores.append(
+                    {'wave': len(self.ca_wave_scores) + 1, 'n_held_out': int(len(pending[0])),
+                     **score_emulators(self, *pending)})
+            return result
+
     return CAHistoryMatchingWorkflow
+
+
+def _report(model, x_scaled, y_scaled, x_scale, y_scale):
+    from libcuflynx.emulators.emulator_trainer import _validation_report
+    return _validation_report(model, np.asarray(x_scaled, dtype=float),
+                              np.asarray(y_scaled, dtype=float), x_scale, y_scale)
+
+
+def score_emulators(workflow, x_scaled, y_scaled):
+    """Per-feature R2 and RMSE of the original and the refitted emulator on held-out runs.
+
+    Both are scored on the same points, in model units, so the difference is the refit's
+    effect alone. The points are NROY candidates -- the region history matching cares
+    about, and where the refit is meant to help; they say nothing about the ruled-out rest
+    of the box. R2 there is relative to the spread of the features *within* NROY, which is
+    small, so it is a stricter score than the original box-wide R2.
+    """
+    x = x_scaled.detach().cpu().numpy() if hasattr(x_scaled, 'detach') else x_scaled
+    y = y_scaled.detach().cpu().numpy() if hasattr(y_scaled, 'detach') else y_scaled
+    scores = {}
+    for name, model in (('original', workflow.ca_original_emulator),
+                        ('refitted', workflow.emulator)):
+        report = _report(model, x, y, workflow.ca_x_scale, workflow.ca_y_scale)
+        scores[f'r2_{name}'] = [float(v) for v in report['r2']]
+        scores[f'rmse_{name}'] = [float(v) for v in report['rmse']]
+    return scores
+
+
+def pooled_validation(workflow):
+    """Both emulators on every wave's held-out runs together; ``None`` without any."""
+    import torch
+
+    held = getattr(workflow, 'ca_validation', None) or []
+    if not held:
+        return None
+    x = torch.cat([pair[0] for pair in held]).detach().cpu().numpy()
+    y = torch.cat([pair[1] for pair in held]).detach().cpu().numpy()
+    return {'n_held_out': int(len(x)), **score_emulators(workflow, x, y)}
 
 
 def _simulator_base():
@@ -285,7 +356,13 @@ def _simulator_base():
     return Simulator
 
 
-def make_simulator(trainer, bundle, comm=None):
+def bundle_feature_bounds(bundle):
+    """The ``feature_bounds`` the emulator was trained with, from its saved settings."""
+    return parse_feature_bounds((bundle.meta.get('settings') or {}).get('feature_bounds'),
+                                bundle.feature_labels)
+
+
+def make_simulator(trainer, bundle, comm=None, feature_bounds=None):
     """An autoemulate ``Simulator`` over the truth model, in the bundle's scaled units."""
     import torch
 
@@ -308,17 +385,25 @@ def make_simulator(trainer, bundle, comm=None):
             if comm is not None:
                 comm.bcast(theta, root=0)
             theta_ok, features = trainer.evaluate(theta)
+            if features is not None and len(features) and feature_bounds:
+                # The training run's feature_bounds apply to every wave's runs too, or the
+                # refits would take back exactly the runs the emulator was fitted without.
+                keep, _ = feature_bounds_mask(features, bundle.feature_labels, feature_bounds)
+                self.n_out_of_feature_bounds += int(np.sum(~keep))
+                theta_ok, features = theta_ok[keep], features[keep]
             if features is None or len(features) == 0:
                 return (torch.empty((0, self.out_dim)), torch.empty((0, self.in_dim)))
             y = torch.as_tensor(bundle.scale_y(features), dtype=torch.float32)
             x_ok = torch.as_tensor(bundle.scale_x(theta_ok), dtype=torch.float32)
             return y, x_ok
 
-    return CASimulator(
+    simulator = CASimulator(
         parameters_range={label: (float(lo), float(hi))
                           for label, lo, hi in zip(labels, mins, maxs)},
         output_names=list(bundle.feature_labels),
         show_progress_bar=False)
+    simulator.n_out_of_feature_bounds = 0
+    return simulator
 
 
 def _worker_loop(trainer, comm):
@@ -365,16 +450,22 @@ def run_history_matching(trainer, bundle, settings, comm=None):
 
     settings = dict(settings or {})
     try:
-        simulator = make_simulator(trainer, bundle, comm=comm)
+        feature_bounds = bundle_feature_bounds(bundle)
+        simulator = make_simulator(trainer, bundle, comm=comm, feature_bounds=feature_bounds)
         specs = observation_specs(trainer.pid.obs_info, bundle.feature_labels,
                                   settings.get('model_discrepancy_frac', 0.0),
                                   settings.get('kde_implausibility', 'hdr'))
         observations = hm_observations(specs, bundle.feature_labels, bundle.meta['y_scale'])
         train_x = train_y = None
         if bundle.x_train is not None and bundle.y_train is not None:
-            # The emulator's own design, so refit_on_all_data really is all the data.
-            train_x = torch.as_tensor(bundle.scale_x(bundle.x_train), dtype=torch.float32)
-            train_y = torch.as_tensor(bundle.scale_y(bundle.y_train), dtype=torch.float32)
+            # The emulator's own design, so refit_on_all_data really is all the data -- less
+            # the runs its feature_bounds left out of the fit, which training_data.npz keeps.
+            seed_x, seed_y = bundle.x_train, bundle.y_train
+            if feature_bounds:
+                keep, _ = feature_bounds_mask(seed_y, bundle.feature_labels, feature_bounds)
+                seed_x, seed_y = seed_x[keep], seed_y[keep]
+            train_x = torch.as_tensor(bundle.scale_x(seed_x), dtype=torch.float32)
+            train_y = torch.as_tensor(bundle.scale_y(seed_y), dtype=torch.float32)
         workflow = _workflow_class()(
             simulator=simulator,
             observations=observations,
@@ -388,6 +479,16 @@ def run_history_matching(trainer, bundle, settings, comm=None):
         workflow.ca_specs = specs
         workflow.ca_y_shift = np.asarray(bundle.meta['y_scale']['shift'], dtype=float)
         workflow.ca_y_span = np.asarray(bundle.meta['y_scale']['span'], dtype=float)
+        # Held-out validation of the refit (see simulate/run on the class).
+        workflow.ca_original_emulator = bundle.model
+        workflow.ca_x_scale = bundle.meta['x_scale']
+        workflow.ca_y_scale = bundle.meta['y_scale']
+        workflow.ca_validation_fraction = float(settings.get('validation_fraction', 0.2))
+        if not 0.0 <= workflow.ca_validation_fraction < 1.0:
+            raise ValueError(f'history_matching_settings.validation_fraction is '
+                             f'{workflow.ca_validation_fraction}; it must be in [0, 1).')
+        workflow.ca_rng = np.random.default_rng(int(settings.get('random_seed', 0)))
+        workflow.ca_validation, workflow.ca_wave_scores = [], []
         n_kde = sum(spec['kind'] == 'kde' for spec in specs)
         if n_kde:
             print(f'[history matching] {n_kde} feature(s) judged against a KDE of their '
@@ -497,15 +598,86 @@ class _matplotlib_compat:
         return False
 
 
-def _wave_evolution_plot(view, label, ref_val, path):
-    """autoemulate's ``plot_wave_evolution``, with a violin under each wave's box plot.
+#: Points on which a prior's analytical density is evaluated for plotting.
+PRIOR_GRID_POINTS = 1001
+
+#: Half-width of a violin at its widest, in x-axis units: seaborn's default width (0.8) with
+#: density_norm='width', so the analytical prior and the waves' violins are drawn alike.
+VIOLIN_HALF_WIDTH = 0.4
+
+
+def prior_densities(pid):
+    """Each calibrated parameter's prior as ``{'type', 'grid', 'pdf'}``, in model units.
+
+    The density is CA's own: ``get_lnprior_from_params`` evaluated along one parameter with
+    the rest held at the centre of the box -- the priors are independent, so that is the
+    parameter's marginal up to a constant, which normalisation removes. So the prior plotted
+    is exactly the one calibration and MCMC use (uniform / exponential / normal, the
+    params_for_id ``prior_*`` hyper-parameters and their defaults, truncation to [min, max]),
+    not a restatement of it. An engine without that method -- one built by hand -- gets the
+    uniform prior on its box, which is what CA uses when no prior is given.
+    """
+    mins = np.asarray(pid.param_id_info['param_mins'], dtype=float)
+    maxs = np.asarray(pid.param_id_info['param_maxs'], dtype=float)
+    types = pid.param_id_info.get('param_prior_types')
+    lnprior = getattr(pid, 'get_lnprior_from_params', None)
+    centre = 0.5 * (mins + maxs)
+    priors = []
+    for idx, (lo, hi) in enumerate(zip(mins, maxs)):
+        grid = np.linspace(lo, hi, PRIOR_GRID_POINTS)
+        prior_type = (types[idx] if types is not None and types[idx] else 'uniform')
+        if lnprior is None:
+            log_pdf = np.zeros_like(grid)
+        else:
+            log_pdf = np.empty_like(grid)
+            for j, value in enumerate(grid):
+                trial = centre.copy()
+                trial[idx] = value
+                log_pdf[j] = lnprior(trial)
+        pdf = np.zeros_like(grid)
+        finite = np.isfinite(log_pdf)
+        if np.any(finite):
+            pdf[finite] = np.exp(log_pdf[finite] - log_pdf[finite].max())
+            area = np.trapezoid(pdf, grid) if hasattr(np, 'trapezoid') else np.trapz(pdf, grid)
+            if area > 0:
+                pdf /= area
+        priors.append({'type': str(prior_type), 'grid': grid, 'pdf': pdf})
+    return priors
+
+
+def prior_box_stats(grid, pdf):
+    """Box-plot statistics of an analytical density, for ``Axes.bxp``.
+
+    Quartiles and median are read off the CDF exactly rather than estimated from samples.
+    Whiskers follow the convention the waves' box plots use (1.5 IQR beyond the quartiles),
+    clipped to the prior's support -- there is nothing beyond [min, max] to reach.
+    """
+    increments = 0.5 * (pdf[1:] + pdf[:-1]) * np.diff(grid)
+    cdf = np.concatenate([[0.0], np.cumsum(increments)])
+    cdf /= cdf[-1]
+    q1, med, q3 = np.interp([0.25, 0.5, 0.75], cdf, grid)
+    support = grid[pdf > 0] if np.any(pdf > 0) else grid
+    iqr = q3 - q1
+    return {'med': med, 'q1': q1, 'q3': q3,
+            'whislo': max(q1 - 1.5 * iqr, support.min()),
+            'whishi': min(q3 + 1.5 * iqr, support.max()),
+            'fliers': []}
+
+
+def _wave_evolution_plot(view, label, ref_val, path, prior=None):
+    """autoemulate's ``plot_wave_evolution``, with a violin under each box, and the prior.
 
     The same data -- each wave's NROY candidates of one parameter -- and the same title,
     axes and true-value line as autoemulate's; its box plot alone hides the shape (a
     bimodal NROY set and a flat one can share a box), so the density is drawn beneath it.
     Written here rather than called because autoemulate's draws a box plot only, and saves
     to the working directory whatever ``fname`` says. Waves are numbered from 1, as in
-    ``wave<N>_nroy.png``. Returns False, drawing nothing, when no wave has NROY points.
+    ``wave<N>_nroy.png``.
+
+    ``prior`` (from :func:`prior_densities`) adds a "Prior" slot left of wave 1. The prior is
+    a distribution, not a set of samples, so it is drawn from its formula: the violin is the
+    density itself and the box its exact quartiles -- sampling it would add noise to the one
+    column that has none. Returns False, drawing nothing, when no wave has NROY points.
     """
     import matplotlib.pyplot as plt
     import pandas as pd
@@ -515,13 +687,16 @@ def _wave_evolution_plot(view, label, ref_val, path):
     frames = []
     for index, (test_x, impl) in enumerate(view.wave_results):
         values = np.asarray(view.get_nroy(impl, test_x)[:, column], dtype=float)
-        frames.append(pd.DataFrame({'Wave': index + 1, label: values}))
+        frames.append(pd.DataFrame({'Wave': str(index + 1), label: values}))
     data = pd.concat(frames, ignore_index=True)
     if data.empty:
         return False
-    order = list(range(1, len(view.wave_results) + 1))
+    waves = [str(index + 1) for index in range(len(view.wave_results))]
+    prior_slot = f'Prior\n({prior["type"]})' if prior is not None else None
+    # A category with no rows keeps its slot, so the prior sits at x = 0 and wave N at x = N.
+    order = ([prior_slot] if prior_slot else []) + waves
 
-    fig, ax = plt.subplots(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(8 + 0.6 * (prior is not None), 5))
     # cut=0 keeps each violin inside the values actually seen: the NROY set is bounded, and
     # a density drawn past its extremes would suggest plausible values nobody sampled.
     sns.violinplot(data=data, x='Wave', y=label, order=order, inner=None, cut=0,
@@ -530,6 +705,20 @@ def _wave_evolution_plot(view, label, ref_val, path):
                 boxprops={'facecolor': 'white', 'zorder': 3},
                 whiskerprops={'zorder': 3}, capprops={'zorder': 3},
                 medianprops={'color': 'black', 'zorder': 4}, ax=ax)
+
+    if prior is not None and np.any(prior['pdf'] > 0):
+        grid, pdf = prior['grid'], prior['pdf']
+        half = VIOLIN_HALF_WIDTH * pdf / pdf.max()
+        ax.fill_betweenx(grid, -half, half, where=pdf > 0, color='wheat',
+                         edgecolor='dimgray', linewidth=0.8, zorder=2)
+        ax.bxp([prior_box_stats(grid, pdf)], positions=[0], widths=0.15, showfliers=False,
+               patch_artist=True, manage_ticks=False,
+               boxprops={'facecolor': 'white', 'edgecolor': '#3a3a3a', 'zorder': 3},
+               whiskerprops={'color': '#3a3a3a', 'zorder': 3},
+               capprops={'color': '#3a3a3a', 'zorder': 3},
+               medianprops={'color': 'black', 'zorder': 4})
+        ax.axvline(0.5, color='lightgray', linewidth=1, zorder=1)
+
     if ref_val is not None and label in ref_val:
         ax.axhline(ref_val[label], color='red', linestyle='--', linewidth=2,
                    label='True value')
@@ -549,7 +738,8 @@ def plot_results(workflow, bundle, trainer, output_dir, ref_val=None):
     * ``wave<N>_nroy.png`` -- ``plot_run``: pair plot of each wave's NROY candidates,
       coloured by mean implausibility, on the params_for_id box.
     * ``<param>_wave_evolution.png`` -- the NROY distribution of one parameter across
-      waves, as a violin with a box plot overlaid (see :func:`_wave_evolution_plot`).
+      waves, as a violin with a box plot overlaid, beside the parameter's analytical prior
+      from params_for_id (see :func:`_wave_evolution_plot`).
 
     ``ref_val`` is an optional ``{param_label: value}`` marked on both (e.g. a known truth
     or a calibrated best fit).
@@ -572,12 +762,93 @@ def plot_results(workflow, bundle, trainer, output_dir, ref_val=None):
             plt.close('all')
             written.append(path)
 
-        for label in (view.calibration_params if view.wave_results else []):
+        priors = prior_densities(trainer.pid) if view.wave_results else []
+        for label, prior in zip(view.calibration_params if view.wave_results else [], priors):
             path = os.path.join(output_dir, f'{label}_wave_evolution.png')
-            if _wave_evolution_plot(view, label, ref, path):
+            if _wave_evolution_plot(view, label, ref, path, prior=prior):
                 written.append(path)
             plt.close('all')
     return written
+
+
+#: Where the refitted emulator is saved, inside the history-matching output directory.
+REFITTED_EMULATOR_SUBDIR = 'refitted_emulator'
+
+
+def _print_validation(validation, feature_labels):
+    pooled = validation.get('pooled')
+    if not pooled:
+        print('[history matching] no held-out runs (validation_fraction 0), so the refit is '
+              'not scored')
+        return
+    print(f'[history matching] held-out R2 on {pooled["n_held_out"]} NROY run(s), '
+          f'original -> refitted emulator:')
+    for label, before, after in zip(feature_labels, pooled['r2_original'],
+                                    pooled['r2_refitted']):
+        print(f'    {before:8.4f} -> {after:8.4f}   {label}')
+
+
+def save_refitted_emulator(workflow, bundle, trainer, nroy_mins, nroy_maxs, directory,
+                           pooled, settings=None):
+    """Save the emulator as the waves left it, as a bundle usable like any other.
+
+    Its box is the **NROY box**, not the original one: it was refitted where the plausible
+    region is, and ``out_of_bounds`` should refuse it elsewhere. The fingerprint is computed
+    against that box, so the bundle matches a run whose params_for_id is the narrowed file
+    written beside it -- point ``params_for_id_file`` there and ``emulator_dir`` here.
+
+    ``feature_r2`` / ``feature_rmse`` (what ``min_r2`` checks at use time) are its scores on
+    the held-out NROY runs. With no held-out runs they are NaN, which ``min_r2`` refuses:
+    an unvalidated emulator should not pass for a validated one. The scaling is the
+    original bundle's -- the emulator was refitted in those coordinates.
+    """
+    import copy
+
+    info = dict(trainer.pid.param_id_info)
+    info['param_mins'] = np.asarray(nroy_mins, dtype=float)
+    info['param_maxs'] = np.asarray(nroy_maxs, dtype=float)
+    n_features = len(bundle.feature_labels)
+    held = getattr(workflow, 'ca_validation', None) or []
+    if held:
+        import torch
+        x = torch.cat([pair[0] for pair in held]).detach().cpu().numpy()
+        y = torch.cat([pair[1] for pair in held]).detach().cpu().numpy()
+        validation = _report(workflow.emulator, x, y, workflow.ca_x_scale, workflow.ca_y_scale)
+    else:
+        nan = [float('nan')] * n_features
+        validation = {key: nan for key in ('r2', 'rmse', 'mae', 'bias', 'max_abs_error',
+                                           'nrmse')}
+        print('[history matching] the refitted emulator has no held-out runs to be scored '
+              'on; its feature_r2 is NaN, so min_r2 will refuse it. Set validation_fraction '
+              'above 0 to validate it.')
+
+    meta = copy.deepcopy(bundle.meta)
+    meta.update({
+        'param_mins': [float(v) for v in nroy_mins],
+        'param_maxs': [float(v) for v in nroy_maxs],
+        'feature_r2': [float(v) for v in validation['r2']],
+        'feature_rmse': [float(v) for v in validation['rmse']],
+        'feature_mae': [float(v) for v in validation['mae']],
+        'feature_bias': [float(v) for v in validation['bias']],
+        'feature_max_abs_error': [float(v) for v in validation['max_abs_error']],
+        'feature_nrmse': [float(v) for v in validation['nrmse']],
+        'fingerprint': fingerprint(info, trainer.pid.obs_info, trainer.pid.protocol_info,
+                                   trainer.pid.model_path),
+        'design': {'source': 'history_matching',
+                   'refitted_from': trainer.output_directory(),
+                   'num_waves': len(workflow.wave_results),
+                   'num_used': int(len(workflow.train_x)),
+                   'num_held_out': int(sum(len(pair[0]) for pair in held)),
+                   'history_matching_settings': dict(settings or {})},
+    })
+    refitted = EmulatorBundle(
+        workflow.emulator, meta,
+        x_train=_unscale_x(bundle, workflow.train_x),
+        y_train=bundle.unscale_y(workflow.train_y.detach().cpu().numpy()),
+        validation=validation if held else None)
+    refitted.save(directory)
+    print(f'[history matching] refitted emulator saved to {directory} (valid on the NROY box)')
+    return directory
 
 
 def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_path=None):
@@ -590,7 +861,13 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
     * ``nroy_bounds.csv`` -- original and NROY min/max per params_for_id entry.
     * ``<params_for_id>_nroy.csv`` -- the params_for_id file with min/max narrowed to the
       NROY box, ready to point a follow-up calibration or emulator run at.
+    * ``refitted_emulator/`` -- the emulator as the waves left it, as a normal bundle whose
+      box is the NROY box (see :func:`save_refitted_emulator`), unless
+      ``settings['save_refitted_emulator']`` is false.
     * the plots of :func:`plot_results`, unless ``settings['plot']`` is false.
+
+    ``summary.json`` also records the held-out validation: per wave and pooled, the R2 and
+    RMSE of the original and the refitted emulator on the same held-out NROY runs.
     """
     import pandas as pd
 
@@ -608,9 +885,16 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
     np.savez(os.path.join(output_dir, 'waves.npz'), param_labels=np.array(labels),
              feature_labels=np.array(bundle.feature_labels), **arrays)
 
+    held = getattr(workflow, 'ca_validation', None) or []
+    held_x = (np.vstack([_unscale_x(bundle, pair[0]) for pair in held]) if held
+              else np.empty((0, len(labels))))
+    held_y = (np.vstack([bundle.unscale_y(pair[1].detach().cpu().numpy()) for pair in held])
+              if held else np.empty((0, len(bundle.feature_labels))))
+    # theta/features are what the emulator was fitted on; the validation_* runs were held out.
     np.savez(os.path.join(output_dir, 'simulations.npz'),
              theta=_unscale_x(bundle, workflow.train_x),
              features=bundle.unscale_y(workflow.train_y.detach().cpu().numpy()),
+             validation_theta=held_x, validation_features=held_y,
              param_labels=np.array(labels), feature_labels=np.array(bundle.feature_labels))
 
     nroy = nroy_theta(workflow, bundle)
@@ -640,6 +924,16 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
                   f'{params_for_id_path} has {len(table)} row(s) for {len(labels)} '
                   f'calibrated entr(ies); use nroy_bounds.csv instead.')
 
+    validation = {'per_wave': list(getattr(workflow, 'ca_wave_scores', []) or []),
+                  'pooled': pooled_validation(workflow)}
+    _print_validation(validation, bundle.feature_labels)
+
+    refitted_dir = None
+    if settings.get('save_refitted_emulator', True) and len(nroy):
+        refitted_dir = save_refitted_emulator(
+            workflow, bundle, trainer, nroy_mins, nroy_maxs,
+            os.path.join(output_dir, REFITTED_EMULATOR_SUBDIR), validation['pooled'], settings)
+
     plots = []
     if settings.get('plot', True):
         plots = plot_results(workflow, bundle, trainer, output_dir)
@@ -648,8 +942,12 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
                'stop_reason': getattr(workflow, 'stop_reason', None),
                'waves': wave_summary(workflow),
                'n_simulations_total': int(len(workflow.train_x)),
+               'n_out_of_feature_bounds': int(getattr(workflow.simulator,
+                                                       'n_out_of_feature_bounds', 0)),
                'emulator_dir': trainer.output_directory(),
                'narrowed_params_for_id': narrowed,
+               'validation': validation,
+               'refitted_emulator_dir': refitted_dir,
                'plots': plots}
     with open(os.path.join(output_dir, 'summary.json'), 'w') as file:
         json.dump(summary, file, indent=2)
