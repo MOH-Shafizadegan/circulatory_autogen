@@ -5,6 +5,15 @@ next release; add to that section as you land a change.
 
 ## Unreleased
 
+### Fixed — history matching ignored `feature_bounds`
+
+The emulator's saved settings kept only plain values and lists, so the `feature_bounds` dict was
+dropped on save and survived only under `design.feature_bounds`. History matching reads the
+bounds from the settings, found none, and filtered nothing, without any warning. The saved
+settings now keep dicts (reduced recursively, dropping only values json cannot hold), and history
+matching falls back to `design.feature_bounds`, so emulators trained before this fix work
+without retraining.
+
 ### Added — `emulator_settings.feature_bounds`: leave corrupted runs out of the fit
 
 `feature_bounds: {data_item_name: [min, max]}` (null for an open side) leaves every training run

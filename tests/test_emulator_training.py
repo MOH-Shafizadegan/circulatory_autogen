@@ -868,6 +868,13 @@ def test_runs_outside_feature_bounds_are_left_out_of_the_fit_but_kept_on_disk(
         assert len(data['y_train']) == 10
     assert '2/10 run(s) outside the bounds' in capsys.readouterr().out
 
+    # The bounds must survive the round trip through disk in the saved *settings*, which is
+    # where history matching reads them -- a dict json-safe-ified away there filtered nothing.
+    from libcuflynx.emulators.history_matching import bundle_feature_bounds
+    reloaded = EmulatorBundle.load(str(directory))
+    assert reloaded.meta['settings']['feature_bounds'] == {labels[0]: [None, upper]}
+    assert bundle_feature_bounds(reloaded) == {labels[0]: (None, upper)}
+
 
 @pytest.mark.unit
 def test_feature_bounds_that_leave_too_few_runs_are_refused(

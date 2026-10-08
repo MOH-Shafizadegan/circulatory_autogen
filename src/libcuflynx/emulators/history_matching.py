@@ -357,9 +357,16 @@ def _simulator_base():
 
 
 def bundle_feature_bounds(bundle):
-    """The ``feature_bounds`` the emulator was trained with, from its saved settings."""
-    return parse_feature_bounds((bundle.meta.get('settings') or {}).get('feature_bounds'),
-                                bundle.feature_labels)
+    """The ``feature_bounds`` the emulator was trained with.
+
+    Read from its saved settings, falling back to ``design.feature_bounds`` -- where an
+    emulator saved before the settings kept dicts still has them (they used to be dropped
+    from the settings on save, so history matching silently filtered nothing).
+    """
+    bounds = (bundle.meta.get('settings') or {}).get('feature_bounds')
+    if not bounds:
+        bounds = (bundle.meta.get('design') or {}).get('feature_bounds')
+    return parse_feature_bounds(bounds, bundle.feature_labels)
 
 
 def make_simulator(trainer, bundle, comm=None, feature_bounds=None):

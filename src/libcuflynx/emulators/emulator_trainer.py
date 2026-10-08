@@ -915,16 +915,29 @@ def _jsonable_settings(settings):
 
     Anything that will not serialise is dropped rather than failing the save: this
     is provenance the *use* path reads back, and losing an exotic value is better
-    than losing the emulator that was just trained for it.
+    than losing the emulator that was just trained for it. Dicts and lists are kept,
+    reduced recursively -- ``feature_bounds`` is a dict, and history matching reads it
+    back from here; dropping it whole meant the bounds silently stopped applying.
     """
-    out = {}
-    for key, value in (settings or {}).items():
-        if isinstance(value, (bool, int, float, str)) or value is None:
-            out[str(key)] = value
-        elif isinstance(value, (list, tuple)):
-            out[str(key)] = [v for v in value
-                             if isinstance(v, (bool, int, float, str)) or v is None]
-    return out
+    return {str(key): reduced for key, value in (settings or {}).items()
+            for reduced in [_jsonable_value(value)] if reduced is not _DROP}
+
+
+#: Marks a value _jsonable_value could not keep.
+_DROP = object()
+
+
+def _jsonable_value(value):
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(k): v for k, raw in value.items()
+                for v in [_jsonable_value(raw)] if v is not _DROP}
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [v for raw in value for v in [_jsonable_value(raw)] if v is not _DROP]
+    return _DROP
 
 
 def _provenance(pid):

@@ -459,3 +459,34 @@ def test_history_matching_applies_the_emulators_feature_bounds(tmp_path):
                                                    dtype=torch.float32))
     assert len(y) == 2 and simulator.n_out_of_feature_bounds == 1
     assert np.allclose(bundle.unscale_y(y.numpy())[:, 0], [2.0, 3.0], rtol=1e-4)
+
+
+@pytest.mark.unit
+def test_feature_bounds_are_found_in_an_emulator_saved_before_the_settings_kept_dicts():
+    """Such a bundle has the bounds only under design.feature_bounds; history matching must
+    still apply them rather than filter nothing."""
+    from libcuflynx.emulators.history_matching import bundle_feature_bounds
+
+    meta = {'param_entry_labels': ['p'], 'param_mins': [0.0], 'param_maxs': [1.0],
+            'feature_labels': ['hr', 'sbp'], 'feature_r2': [1.0, 1.0],
+            'x_scale': {'shift': [0.0], 'span': [1.0]},
+            'y_scale': {'shift': [0.0, 0.0], 'span': [1.0, 1.0]}, 'fingerprint': 'x',
+            'settings': {'min_r2': 0.9},                       # feature_bounds dropped
+            'design': {'feature_bounds': {'hr': [30.0, 120.0]}}}
+    assert bundle_feature_bounds(EmulatorBundle(None, meta)) == {'hr': (30.0, 120.0)}
+    meta['settings']['feature_bounds'] = {'sbp': [None, 200.0]}   # settings win when present
+    assert bundle_feature_bounds(EmulatorBundle(None, meta)) == {'sbp': (None, 200.0)}
+
+
+@pytest.mark.unit
+def test_jsonable_settings_keep_nested_values_and_drop_only_what_cannot_serialise():
+    from libcuflynx.emulators.emulator_trainer import _jsonable_settings
+
+    settings = {'feature_bounds': {'hr': [30, None], 'sbp': (np.float64(1.0), 2)},
+                'models': ['GaussianProcessRBF'], 'min_r2': np.float32(0.5),
+                'callback': print, 'nested': {'ok': 1, 'bad': object()}}
+    out = _jsonable_settings(settings)
+    assert out == {'feature_bounds': {'hr': [30, None], 'sbp': [1.0, 2]},
+                   'models': ['GaussianProcessRBF'], 'min_r2': pytest.approx(0.5),
+                   'nested': {'ok': 1}}
+    json.dumps(out)
