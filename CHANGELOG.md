@@ -23,7 +23,11 @@ each wave's emulator, cumulatively), per-parameter shrinkage (NROY 5-95% range o
 range), held-out RMSE/sigma_obs of the original vs refitted emulator with bootstrap intervals,
 uncertainty coverage at 1/2/3 sigma, the emulators' NROY verdicts against the held-out runs' true
 verdicts (wrongly ruled out vs wrongly kept), which features rule candidates out, and how each
-wave's simulations were used. Also fixed: per-wave validation scores were numbered by count of
+wave's simulations were used. `hm_emulator_comparison.png` compares the final emulator with the
+original on the same unseen runs (every wave's held-out runs, which neither was fitted on), paired:
+RMSE/sigma_obs per feature, the improvement ratio with paired-bootstrap intervals, point-by-point
+win rate, calibration curves, NLPD, and verdict accuracy against the simulated truth, repeated on
+the truly-plausible subset (`final_comparison` in `diagnostics.json`). Also fixed: per-wave validation scores were numbered by count of
 scored waves, so a wave with no held-out runs shifted the numbers of every later wave.
 
 ### Added — `emulator_settings.feature_bounds`: leave corrupted runs out of the fit

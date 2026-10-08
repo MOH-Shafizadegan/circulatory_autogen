@@ -153,7 +153,8 @@ def compute_diagnostics(workflow, bundle, prior_mins, prior_maxs, seed=0):
             'n_reference_samples': (int(len(workflow.ca_reference_x))
                                     if getattr(workflow, 'ca_reference_x', None) is not None
                                     else 0),
-            'waves': waves, 'drivers': drivers, 'reference': reference}
+            'waves': waves, 'drivers': drivers, 'reference': reference,
+            'final_comparison': compare_final_emulator(workflow, seed=seed)}
 
 
 def save_diagnostics(diagnostics, path):
@@ -462,3 +463,271 @@ def plot_diagnostics(diagnostics, output_dir):
                 plt.close('all')
     return written
 
+
+# ---------------------------------------------------------------------- final vs original
+
+#: Nominal coverage levels of the calibration curve.
+CALIBRATION_LEVELS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99)
+
+#: Fewest points a subset needs before its metrics are reported.
+MIN_SUBSET_POINTS = 5
+
+
+def _metrics(error, var, sigma, active):
+    """The comparison metrics for one emulator on one set of points, per feature and pooled.
+
+    ``error`` and ``var`` are (points, features) in model units; ``var`` is the emulator's
+    predictive variance of the simulator output. NLPD is the Gaussian negative log predictive
+    density per point and feature -- a proper scoring rule, so it rewards an emulator for being
+    right *and* for knowing how right it is; its differences are unit-free.
+    """
+    from scipy.special import ndtri
+
+    e, v = error[:, active], var[:, active]
+    s = sigma[active]
+    v_safe = np.where(np.isfinite(v) & (v > 0), v, np.nan)
+    z = np.abs(e) / np.sqrt(v_safe)
+    nominal = np.asarray(CALIBRATION_LEVELS)
+    observed = np.array([np.nanmean(z < ndtri((1 + p) / 2)) for p in nominal])
+    nlpd = 0.5 * np.log(2 * np.pi * v_safe) + e ** 2 / (2 * v_safe)
+    return {'rmse_over_sigma': (np.sqrt(np.mean(e ** 2, axis=0)) / s).tolist(),
+            'mae_over_sigma': (np.mean(np.abs(e), axis=0) / s).tolist(),
+            'bias_over_sigma': (np.mean(e, axis=0) / s).tolist(),
+            'nlpd': np.nanmean(nlpd, axis=0).tolist(),
+            'calibration_observed': observed.tolist(),
+            'calibration_error': float(np.nanmean(np.abs(observed - nominal)))}
+
+
+def _decision_rates(counts):
+    plausible = counts['kept_correctly'] + counts['wrongly_ruled_out']
+    implausible = counts['ruled_out_correctly'] + counts['wrongly_kept']
+    total = plausible + implausible
+    return {'wrongly_ruled_out_rate': (counts['wrongly_ruled_out'] / plausible
+                                       if plausible else float('nan')),
+            'wrongly_kept_rate': (counts['wrongly_kept'] / implausible
+                                  if implausible else float('nan')),
+            'accuracy': ((counts['kept_correctly'] + counts['ruled_out_correctly']) / total
+                         if total else float('nan')),
+            **counts}
+
+
+def compare_final_emulator(workflow, seed=0):
+    """The emulator after history matching against the one it started from, fairly.
+
+    Test points: every wave's held-out runs, pooled. No emulator was ever fitted on them --
+    the original saw none of history matching's runs, and the held-out runs never enter the
+    refits' training data -- and both are scored on the *same* points, so the comparison is
+    paired: ratios and differences get paired-bootstrap intervals, and each (point, feature)
+    says which emulator was closer. (The original's own test split cannot be used: the
+    refits are trained on the whole original design.)
+
+    Scope: the held-out runs lie in the NROY regions history matching sampled, so this says
+    how the emulators compare *there* -- where history matching needs them, and where the
+    refits were concentrated -- not over the full prior box. The ``truly_plausible`` subset
+    (runs whose *simulated* outputs are NROY) is chosen by neither emulator.
+    """
+    import torch
+    from libcuflynx.emulators.history_matching import implausibility_matrix
+
+    held = getattr(workflow, 'ca_validation', None) or []
+    if not held:
+        return None
+    x = torch.cat([pair[0] for pair in held])
+    y_true = (torch.cat([pair[1] for pair in held]).detach().cpu().numpy() * workflow.ca_y_span
+              + workflow.ca_y_shift)
+    specs = workflow.ca_specs
+    sigma = observation_sigma(specs)
+    active = np.isfinite(sigma) & (sigma > 0)
+    predictions = {name: workflow.ca_predict(model, x) for name, model in
+                   (('original', workflow.ca_original_emulator), ('final', workflow.emulator))}
+    errors = {name: mean - y_true for name, (mean, _) in predictions.items()}
+    truth = workflow._create_nroy_mask(torch.as_tensor(
+        implausibility_matrix(specs, y_true, np.zeros_like(y_true)))).cpu().numpy()
+
+    def scope(rows):
+        out = {'n_points': int(rows.sum())}
+        if rows.sum() < MIN_SUBSET_POINTS:
+            return out
+        for name, (mean, var) in predictions.items():
+            out[name] = _metrics(errors[name][rows], var[rows], sigma, active)
+            out[name]['decisions'] = _decision_rates(
+                _decisions(workflow, specs, y_true[rows], mean[rows], var[rows]))
+        # Paired: the same resampled points for both emulators.
+        rng = np.random.default_rng(seed)
+        eo, ef = errors['original'][rows][:, active], errors['final'][rows][:, active]
+        picks = rng.integers(0, len(eo), size=(BOOTSTRAP_RESAMPLES, len(eo)))
+        ratio = (np.sqrt(np.mean(ef[picks] ** 2, axis=1))
+                 / np.sqrt(np.mean(eo[picks] ** 2, axis=1)))           # (B, features)
+        point_ratio = np.sqrt(np.mean(ef ** 2, axis=0)) / np.sqrt(np.mean(eo ** 2, axis=0))
+        out['rmse_ratio'] = point_ratio.tolist()
+        out['rmse_ratio_ci'] = [np.quantile(ratio, 0.025, axis=0).tolist(),
+                                np.quantile(ratio, 0.975, axis=0).tolist()]
+        median_ratio = np.median(ratio, axis=1)
+        out['rmse_ratio_median'] = float(np.median(point_ratio))
+        out['rmse_ratio_median_ci'] = [float(np.quantile(median_ratio, 0.025)),
+                                       float(np.quantile(median_ratio, 0.975))]
+        out['win_rate'] = float(np.mean(np.abs(ef) < np.abs(eo)))
+        out['win_rate_per_feature'] = np.mean(np.abs(ef) < np.abs(eo), axis=0).tolist()
+        return out
+
+    everything = np.ones(len(y_true), dtype=bool)
+    return {'scope': 'held-out runs of every wave, pooled (NROY regions sampled)',
+            'feature_labels': [label for label, keep in
+                               zip(workflow.simulator.output_names, active) if keep],
+            'calibration_levels': list(CALIBRATION_LEVELS),
+            'all_held_out': scope(everything),
+            'truly_plausible': scope(truth),
+            'points': {'abs_error_over_sigma_original':
+                       (np.abs(errors['original'][:, active]) / sigma[active]).tolist(),
+                       'abs_error_over_sigma_final':
+                       (np.abs(errors['final'][:, active]) / sigma[active]).tolist(),
+                       'truly_plausible': truth.tolist()}}
+
+
+def plot_final_comparison(diagnostics, path):
+    """One page comparing the final emulator with the original on the same held-out runs."""
+    import matplotlib.pyplot as plt
+
+    comparison = diagnostics.get('final_comparison')
+    if not comparison or 'original' not in comparison['all_held_out']:
+        return False
+    scope = comparison['all_held_out']
+    labels = comparison['feature_labels']
+    n_features = len(labels)
+    original, final = scope['original'], scope['final']
+
+    fig = plt.figure(figsize=(17, 10))
+    grid = fig.add_gridspec(2, 3, width_ratios=[1.25, 1, 1])
+
+    # A. RMSE/sigma_obs per feature, paired bars, % change.
+    ax = fig.add_subplot(grid[0, 0])
+    pos = np.arange(n_features)
+    ax.barh(pos + 0.2, original['rmse_over_sigma'], height=0.4, color=ORIGINAL_COLOUR,
+            label='original')
+    ax.barh(pos - 0.2, final['rmse_over_sigma'], height=0.4, color=REFITTED_COLOUR,
+            label='final')
+    for i, (o, f) in enumerate(zip(original['rmse_over_sigma'], final['rmse_over_sigma'])):
+        ax.text(max(o, f) * 1.02, i, f'{100 * (f / o - 1):+.0f}%', va='center', fontsize=8,
+                color='#2b7a3d' if f < o else '#b0303f')
+    ax.axvline(1.0, color='black', linestyle=':', linewidth=1)
+    ax.set_yticks(pos)
+    ax.set_yticklabels(labels, fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlabel('RMSE / σ_obs  (lower is better; dotted: data noise)')
+    ax.set_title('A. Accuracy per feature', fontsize=10)
+    ax.legend(fontsize=8, loc='lower right')
+
+    # B. Ratio final/original with paired 95% CI: below 1 = final better.
+    ax = fig.add_subplot(grid[0, 1])
+    ratio = np.asarray(scope['rmse_ratio'])
+    lo, hi = (np.asarray(v) for v in scope['rmse_ratio_ci'])
+    colours = ['#2b7a3d' if h < 1 else '#b0303f' if l > 1 else '#555555'
+               for l, h in zip(lo, hi)]
+    for r, l, h, y, colour in zip(ratio, lo, hi, pos, colours):
+        ax.errorbar([r], [y], xerr=[[r - l], [h - r]], fmt='none', ecolor=colour, capsize=3)
+    ax.scatter(ratio, pos, color=colours, zorder=3)
+    ax.axvline(1.0, color='black', linewidth=1)
+    ax.set_xscale('log')
+    ax.set_yticks(pos)
+    ax.set_yticklabels(labels, fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlabel('RMSE ratio final / original (log; below 1: final better)')
+    ax.set_title(f'B. Improvement, paired 95% CI\nmedian ratio {scope["rmse_ratio_median"]:.2f} '
+                 f'[{scope["rmse_ratio_median_ci"][0]:.2f}, '
+                 f'{scope["rmse_ratio_median_ci"][1]:.2f}]  (green: significant gain)',
+                 fontsize=10)
+
+    # C. Paired per-point errors: below the diagonal, the final emulator was closer.
+    ax = fig.add_subplot(grid[0, 2])
+    points = comparison['points']
+    eo = np.asarray(points['abs_error_over_sigma_original']).ravel()
+    ef = np.asarray(points['abs_error_over_sigma_final']).ravel()
+    floor = max(1e-4, np.nanmin(np.concatenate([eo, ef])[np.concatenate([eo, ef]) > 0]))
+    eo, ef = np.maximum(eo, floor), np.maximum(ef, floor)
+    ax.scatter(eo, ef, s=8, alpha=0.4, color=REFITTED_COLOUR)
+    limits = [floor, max(eo.max(), ef.max()) * 1.2]
+    ax.plot(limits, limits, color='black', linewidth=1)
+    ax.set_xscale('log')
+    ax.set_yscale('log')
+    ax.set_xlabel('|error| / σ_obs, original')
+    ax.set_ylabel('|error| / σ_obs, final')
+    ax.set_title(f'C. Point by point: final closer on {100 * scope["win_rate"]:.0f}% '
+                 f'of (run, feature) pairs', fontsize=10)
+
+    # D. Calibration curve.
+    ax = fig.add_subplot(grid[1, 0])
+    nominal = comparison['calibration_levels']
+    ax.plot([0, 1], [0, 1], color='black', linewidth=1)
+    ax.plot(nominal, original['calibration_observed'], '--o', color=ORIGINAL_COLOUR, ms=4,
+            label=f'original (mean |gap| {original["calibration_error"]:.3f})')
+    ax.plot(nominal, final['calibration_observed'], '-o', color=REFITTED_COLOUR, ms=4,
+            label=f'final (mean |gap| {final["calibration_error"]:.3f})')
+    ax.set_xlabel('nominal coverage of the predicted interval')
+    ax.set_ylabel('observed coverage')
+    ax.set_title('D. Uncertainty calibration\n(below the line: overconfident, risks ruling out '
+                 'good parameters; above: underconfident, rules out too little)', fontsize=9)
+    ax.legend(fontsize=8)
+
+    # E. Decisions against the truth, as rates.
+    ax = fig.add_subplot(grid[1, 1])
+    decisions = scope['final']['decisions']
+    n_plausible = decisions['kept_correctly'] + decisions['wrongly_ruled_out']
+    n_implausible = decisions['ruled_out_correctly'] + decisions['wrongly_kept']
+    # The counts behind each rate: a rate over two runs reads like one over two hundred.
+    keys = [('wrongly_ruled_out_rate', f'wrongly ruled out\n(of {n_plausible} truly plausible)'),
+            ('wrongly_kept_rate', f'wrongly kept\n(of {n_implausible} truly implausible)'),
+            ('accuracy', f'verdict accuracy\n(of {n_plausible + n_implausible})')]
+    x = np.arange(len(keys))
+    for offset, name, colour in ((-0.2, 'original', ORIGINAL_COLOUR),
+                                 (0.2, 'final', REFITTED_COLOUR)):
+        values = [scope[name]['decisions'][key] for key, _ in keys]
+        ax.bar(x + offset, values, width=0.38, color=colour, label=name)
+        for xi, v in zip(x + offset, values):
+            ax.text(xi, (v if np.isfinite(v) else 0) + 0.01, f'{v:.2f}', ha='center',
+                    fontsize=8)
+    ax.set_xticks(x)
+    ax.set_xticklabels([label for _, label in keys], fontsize=8)
+    ax.set_ylim(0, 1.1)
+    ax.set_title('E. NROY verdicts against the simulated truth', fontsize=10)
+    ax.legend(fontsize=8)
+
+    # F. Summary table, both scopes.
+    ax = fig.add_subplot(grid[1, 2])
+    ax.axis('off')
+    rows = []
+    for title, key in (('all held-out', 'all_held_out'),
+                       ('truly plausible only', 'truly_plausible')):
+        part = comparison[key]
+        if 'original' not in part:
+            rows.append([f'{title} (n={part["n_points"]})', 'too few points', '', ''])
+            continue
+        o, f = part['original'], part['final']
+        rows.append([f'{title} (n={part["n_points"]})', 'original', 'final', 'change'])
+        for metric, label in (('rmse_over_sigma', 'median RMSE/σ'),
+                              ('mae_over_sigma', 'median MAE/σ'), ('nlpd', 'median NLPD')):
+            vo, vf = float(np.nanmedian(o[metric])), float(np.nanmedian(f[metric]))
+            change = (f'{100 * (vf / vo - 1):+.0f}%' if metric != 'nlpd'
+                      else f'{vf - vo:+.2f}')
+            rows.append([f'  {label}', f'{vo:.3g}', f'{vf:.3g}', change])
+        rows.append(['  calibration |gap|', f'{o["calibration_error"]:.3f}',
+                     f'{f["calibration_error"]:.3f}',
+                     f'{f["calibration_error"] - o["calibration_error"]:+.3f}'])
+        rows.append(['  verdict accuracy', f'{o["decisions"]["accuracy"]:.2f}',
+                     f'{f["decisions"]["accuracy"]:.2f}',
+                     f'{f["decisions"]["accuracy"] - o["decisions"]["accuracy"]:+.2f}'])
+        rows.append(['  win rate (final closer)', '', f'{100 * part["win_rate"]:.0f}%', ''])
+    table = ax.table(cellText=rows, loc='upper center', cellLoc='left',
+                     colWidths=[0.46, 0.18, 0.18, 0.18])
+    table.auto_set_font_size(False)
+    table.set_fontsize(8)
+    table.scale(1, 1.25)
+    ax.set_title('F. Summary (lower RMSE, MAE, NLPD and |gap| are better)', fontsize=10)
+
+    fig.suptitle('Final emulator after history matching vs the original, on the same unseen '
+                 f'runs (n={scope["n_points"]}; {comparison["scope"]})', fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=200, bbox_inches='tight')
+    return True
+
+
+FIGURES['hm_emulator_comparison.png'] = plot_final_comparison

@@ -485,6 +485,35 @@ per question:
 | `diag_decisions.png` | Are its decisions right? | Each held-out run's true NROY verdict is known from its simulated outputs. Bars count the emulator verdicts that are correct, **wrongly ruled out** (the dangerous kind) and wrongly kept, for the original and the refitted emulator. |
 | `diag_rule_out_drivers.png` | What is doing the ruling out? | Per wave, the share of ruled-out candidates each feature decided. One feature ruling out nearly everything often means that observation, or the emulator for it, needs checking. |
 
+#### Is the final emulator better? `hm_emulator_comparison.png`
+
+One page comparing the emulator as history matching leaves it with the one it started from.
+The comparison is designed to be fair:
+
+* **Unseen by both.** The test points are every wave's held-out runs, pooled. The original
+  emulator never saw any of history matching's runs, and held-out runs never enter the refits'
+  training data. (The original's own test split cannot be used, because the refits are trained
+  on the whole original design.)
+* **Paired.** Both emulators are scored on the *same* runs. Improvements are ratios with
+  paired-bootstrap 95% intervals, and every run says which emulator was closer.
+* **Scope stated.** The held-out runs lie in the plausible regions history matching sampled,
+  which is where it needs the emulator and where the refits concentrated. So this compares
+  the emulators *there*, not over the whole prior box. The table repeats every metric on the
+  runs that are truly plausible according to their simulations, a subset chosen by neither
+  emulator.
+
+| Panel | Shows |
+|---|---|
+| A | RMSE/σ_obs per feature, original vs final, with % change |
+| B | the ratio final/original per feature with its paired 95% interval (green: a significant gain) and the median ratio |
+| C | each run and feature's error under both emulators. Below the diagonal, the final one was closer; the title gives the share |
+| D | calibration curve: observed against nominal coverage. Below the line is overconfident (risks ruling out good parameters), above is underconfident (rules out too little) |
+| E | verdicts against the simulated truth: wrongly ruled out, wrongly kept and accuracy, with the counts behind each rate |
+| F | summary table for both scopes: RMSE/σ, MAE/σ, NLPD (negative log predictive density, which rewards accuracy *and* honest uncertainty; lower is better), calibration gap, verdict accuracy, win rate |
+
+Read the counts in E. A rate over two runs is not evidence. The same numbers are in
+`diagnostics.json` under `final_comparison`.
+
 The summary page also shows how each wave's simulations were used: fitted on, held out,
 outside `feature_bounds`, or failed.
 

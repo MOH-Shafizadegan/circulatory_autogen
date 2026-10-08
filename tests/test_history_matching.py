@@ -320,6 +320,18 @@ def test_history_matching_narrows_the_box_around_the_truth(tmp_path):
         assert set(wave['coverage_refitted']) == {'1', '2', '3'}
     assert len(diagnostics['drivers']) == len(workflow.wave_results)
 
+    # Final vs original: paired on the same unseen runs, and favouring the refit here.
+    comparison = diagnostics['final_comparison']
+    held = comparison['all_held_out']
+    assert held['n_points'] == pooled['n_held_out']
+    assert len(comparison['points']['abs_error_over_sigma_final']) == held['n_points']
+    lo_ci, hi_ci = (np.asarray(v) for v in held['rmse_ratio_ci'])
+    assert np.all(lo_ci <= np.asarray(held['rmse_ratio']) + 1e-9)
+    assert np.all(np.asarray(held['rmse_ratio']) <= hi_ci + 1e-9)
+    assert held['rmse_ratio_median'] < 1.0 and 0.0 <= held['win_rate'] <= 1.0
+    assert np.nanmedian(held['final']['nlpd']) < np.nanmedian(held['original']['nlpd'])
+    assert comparison['truly_plausible']['n_points'] <= held['n_points']
+    assert (out / 'hm_emulator_comparison.png').is_file()
     for name in ('hm_summary.png', 'diag_error_trend.png', 'diag_coverage.png',
                  'diag_decisions.png', 'diag_nroy_volume.png', 'diag_shrinkage.png',
                  'diag_rule_out_drivers.png'):
@@ -538,6 +550,33 @@ def test_rule_out_drivers_name_the_deciding_feature():
     workflow.rank = 2
     shares, n_out = rule_out_drivers(workflow, impl)
     assert n_out == 1 and shares == pytest.approx([1.0, 0.0, 0.0])
+
+
+@pytest.mark.unit
+def test_comparison_metrics_on_known_errors():
+    from scipy.stats import norm
+    from libcuflynx.emulators.history_matching_diagnostics import (CALIBRATION_LEVELS,
+                                                                   _decision_rates, _metrics)
+
+    error = np.array([[1.0, 4.0], [-1.0, -4.0], [3.0, 4.0], [-3.0, -4.0]])
+    var = np.full_like(error, 4.0)                       # predicted sigma 2
+    out = _metrics(error, var, np.array([2.0, 1.0]), np.array([True, False]))
+    assert out['rmse_over_sigma'] == pytest.approx([np.sqrt(5.0) / 2.0])
+    assert out['mae_over_sigma'] == pytest.approx([1.0])
+    assert out['bias_over_sigma'] == pytest.approx([0.0])
+    expected_nlpd = np.mean([-norm.logpdf(e, scale=2.0) for e in (1.0, -1.0, 3.0, -3.0)])
+    assert out['nlpd'] == pytest.approx([expected_nlpd])
+    # |z| = 0.5, 0.5, 1.5, 1.5: half inside any interval narrower than 1.5 sigma.
+    assert len(out['calibration_observed']) == len(CALIBRATION_LEVELS)
+
+    rates = _decision_rates({'kept_correctly': 6, 'ruled_out_correctly': 1,
+                             'wrongly_ruled_out': 2, 'wrongly_kept': 1})
+    assert rates['wrongly_ruled_out_rate'] == pytest.approx(2 / 8)
+    assert rates['wrongly_kept_rate'] == pytest.approx(1 / 2)
+    assert rates['accuracy'] == pytest.approx(7 / 10)
+    assert np.isnan(_decision_rates({'kept_correctly': 0, 'ruled_out_correctly': 3,
+                                     'wrongly_ruled_out': 0, 'wrongly_kept': 0})
+                    ['wrongly_ruled_out_rate'])
 
 
 @pytest.mark.unit
