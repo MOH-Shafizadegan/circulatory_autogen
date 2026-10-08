@@ -14,6 +14,18 @@ settings now keep dicts (reduced recursively, dropping only values json cannot h
 matching falls back to `design.feature_bounds`, so emulators trained before this fix work
 without retraining.
 
+### Added — history-matching diagnostics across waves
+
+With `history_matching_settings.diagnostics` (default on), a run records and plots how it behaves
+wave by wave: `diagnostics.json`, a one-page `hm_summary.png`, and `diag_*.png` figures for the NROY
+volume (a fixed uniform reference sample of the original box, `n_reference_samples`, scored with
+each wave's emulator, cumulatively), per-parameter shrinkage (NROY 5-95% range over the prior
+range), held-out RMSE/sigma_obs of the original vs refitted emulator with bootstrap intervals,
+uncertainty coverage at 1/2/3 sigma, the emulators' NROY verdicts against the held-out runs' true
+verdicts (wrongly ruled out vs wrongly kept), which features rule candidates out, and how each
+wave's simulations were used. Also fixed: per-wave validation scores were numbered by count of
+scored waves, so a wave with no held-out runs shifted the numbers of every later wave.
+
 ### Added — `emulator_settings.feature_bounds`: leave corrupted runs out of the fit
 
 `feature_bounds: {data_item_name: [min, max]}` (null for an open side) leaves every training run

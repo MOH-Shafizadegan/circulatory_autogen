@@ -2033,6 +2033,19 @@ ANALYSIS_OPTIONS = {
                              'history_matching/refitted_emulator, as a normal bundle whose '
                              'box is the NROY box: use it with the narrowed params_for_id '
                              'file and emulator_dir pointing there.')},
+            {'name': 'diagnostics', 'type': 'bool', 'default': True, 'required': False,
+             'description': ('Record and plot how the run behaves across waves: held-out '
+                             'emulator error relative to the observation std, uncertainty '
+                             'coverage and NROY verdicts against the truth (original vs '
+                             'refitted), the NROY volume and per-parameter shrinkage on a '
+                             'fixed reference sample, and which features rule candidates '
+                             'out. Written to diagnostics.json, hm_summary.png and '
+                             'diag_*.png.')},
+            {'name': 'n_reference_samples', 'type': 'int', 'default': 20000,
+             'required': False,
+             'description': ('Size of the fixed sample, uniform over the original box, that '
+                             'each wave\'s emulator scores to measure the NROY volume. The '
+                             'smallest volume it can resolve is 1/n_reference_samples.')},
             {'name': 'plot', 'type': 'bool', 'default': True, 'required': False,
              'description': ('Save autoemulate\'s plots: a pair plot of each wave\'s NROY '
                              'candidates, and each parameter\'s NROY distribution by wave.')},

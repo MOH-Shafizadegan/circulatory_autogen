@@ -251,6 +251,10 @@ history_matching_settings:
   validation_fraction: 0.2
   # save the refitted emulator (valid on the NROY box) to history_matching/refitted_emulator
   save_refitted_emulator: true
+  # across-wave diagnostics: hm_summary.png + diag_*.png + diagnostics.json
+  diagnostics: true
+  # fixed reference sample for the NROY volume (smallest resolvable volume: 1/this)
+  n_reference_samples: 20000
   # save autoemulate's plots (per-wave NROY pair plots, per-parameter wave evolution)
   plot: true
 

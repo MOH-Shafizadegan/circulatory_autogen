@@ -285,32 +285,106 @@ def _workflow_class():
             refitted emulator honestly; they are real simulations at NROY points, which is
             exactly the region the refit is meant to improve.
             """
-            y, x = self.simulator.forward_batch(x)
-            y, x = y.to(self.device), x.to(self.device)
-            n_hold = int(round(self.ca_validation_fraction * len(x)))
-            n_hold = min(n_hold, len(x) - 2)          # keep something to refit on
-            held = np.zeros(len(x), dtype=bool)
+            out_of_bounds_before = getattr(self.simulator, 'n_out_of_feature_bounds', 0)
+            y, x_ok = self.simulator.forward_batch(x)
+            y, x_ok = y.to(self.device), x_ok.to(self.device)
+            n_hold = int(round(self.ca_validation_fraction * len(x_ok)))
+            n_hold = min(n_hold, len(x_ok) - 2)          # keep something to refit on
+            held = np.zeros(len(x_ok), dtype=bool)
             if n_hold > 0:
-                held[self.ca_rng.permutation(len(x))[:n_hold]] = True
+                held[self.ca_rng.permutation(len(x_ok))[:n_hold]] = True
             keep = torch.as_tensor(~held, device=self.device)
-            self.ca_pending_validation = (x[~keep], y[~keep])
+            self.ca_pending_validation = (x_ok[~keep], y[~keep])
+            self.ca_pending_counts = {
+                'n_requested': int(len(x)),
+                'n_out_of_feature_bounds': int(getattr(self.simulator,
+                                                       'n_out_of_feature_bounds', 0)
+                                               - out_of_bounds_before),
+                'n_fit': int(keep.sum()), 'n_held_out': int((~keep).sum())}
+            # Failed = asked for but neither returned nor dropped for its bounds.
+            self.ca_pending_counts['n_failed'] = (
+                self.ca_pending_counts['n_requested'] - int(len(x_ok))
+                - self.ca_pending_counts['n_out_of_feature_bounds'])
             self.train_y = torch.cat([self.train_y, y[keep]], dim=0)
-            self.train_x = torch.cat([self.train_x, x[keep]], dim=0)
-            return x[keep], y[keep]
+            self.train_x = torch.cat([self.train_x, x_ok[keep]], dim=0)
+            return x_ok[keep], y[keep]
 
         def run(self, *args, **kwargs):
-            """One wave, then both emulators scored on that wave's held-out runs."""
-            self.ca_pending_validation = None
+            """One wave, then the diagnostics: both emulators on the held-out runs, and the
+            fixed reference sample scored with the refitted one."""
+            self.ca_pending_validation, self.ca_pending_counts = None, {}
+            self.ca_wave_index += 1
+            scoring_emulator = self.emulator          # the one this wave's candidates meet
             result = super().run(*args, **kwargs)
+            record = {'wave': self.ca_wave_index, **self.ca_pending_counts}
             pending = self.ca_pending_validation
             if pending is not None and len(pending[0]):
                 self.ca_validation.append(pending)
                 self.ca_wave_scores.append(
-                    {'wave': len(self.ca_wave_scores) + 1, 'n_held_out': int(len(pending[0])),
+                    {'wave': self.ca_wave_index, 'n_held_out': int(len(pending[0])),
                      **score_emulators(self, *pending)})
+                if self.ca_diagnostics:
+                    x_held, y_held = pending
+                    record['held_out'] = {
+                        'theta': _unscale_scaled_x(self, x_held),
+                        'y_true': y_held.detach().cpu().numpy() * self.ca_y_span
+                        + self.ca_y_shift}
+                    for name, model in (('original', self.ca_original_emulator),
+                                        ('scoring', scoring_emulator),
+                                        ('refitted', self.emulator)):
+                        mean, var = self.ca_predict(model, x_held)
+                        record['held_out'][f'mean_{name}'] = mean
+                        record['held_out'][f'var_{name}'] = var
+            self.ca_wave_records.append(record)
+            if self.ca_diagnostics:
+                self.ca_record_reference(self.ca_wave_index)
             return result
 
+        def ca_predict(self, model, x_scaled):
+            """Emulator mean and variance at scaled ``x``, in model units (variance NaN when
+            the emulator gives none)."""
+            with torch.no_grad():
+                mean, var = model.predict_mean_and_variance(x_scaled.float())
+            mean = mean.detach().cpu().numpy() * self.ca_y_span + self.ca_y_shift
+            var = (np.full_like(mean, np.nan) if var is None
+                   else var.detach().cpu().numpy() * self.ca_y_span ** 2)
+            return mean, var
+
+        def ca_record_reference(self, wave):
+            """Score the fixed reference sample with the current emulator.
+
+            The sample is uniform over the *original* box and the same every wave, so its
+            NROY share is comparable across waves -- unlike a wave's own NROY fraction, which
+            is relative to the cloud it drew its candidates from. Kept both per emulator and
+            cumulatively (a point ruled out by any wave's emulator stays out), which is the
+            standard definition of the NROY region after k waves.
+            """
+            reference = self.ca_reference_x
+            mean, var = self.ca_predict(self.emulator, reference)
+            impl = implausibility_matrix(self.ca_specs, mean, var)
+            mask = self._create_nroy_mask(torch.as_tensor(impl)).cpu().numpy()
+            self.ca_reference_cumulative = (mask if self.ca_reference_cumulative is None
+                                            else self.ca_reference_cumulative & mask)
+            theta = _unscale_scaled_x(self, reference)
+            cumulative = theta[self.ca_reference_cumulative]
+            self.ca_reference_records.append({
+                'wave': int(wave),
+                'nroy_fraction_emulator': float(mask.mean()),
+                'nroy_fraction_cumulative': float(self.ca_reference_cumulative.mean()),
+                'n_nroy_cumulative': int(self.ca_reference_cumulative.sum()),
+                'q05': (np.quantile(cumulative, 0.05, axis=0).tolist() if len(cumulative)
+                        else [float('nan')] * theta.shape[1]),
+                'q95': (np.quantile(cumulative, 0.95, axis=0).tolist() if len(cumulative)
+                        else [float('nan')] * theta.shape[1])})
+
     return CAHistoryMatchingWorkflow
+
+
+def _unscale_scaled_x(workflow, x_scaled):
+    x = x_scaled.detach().cpu().numpy() if hasattr(x_scaled, 'detach') else x_scaled
+    scale = workflow.ca_x_scale
+    return (np.asarray(x, dtype=float) * np.asarray(scale['span'], dtype=float)
+            + np.asarray(scale['shift'], dtype=float))
 
 
 def _report(model, x_scaled, y_scaled, x_scale, y_scale):
@@ -496,6 +570,21 @@ def run_history_matching(trainer, bundle, settings, comm=None):
                              f'{workflow.ca_validation_fraction}; it must be in [0, 1).')
         workflow.ca_rng = np.random.default_rng(int(settings.get('random_seed', 0)))
         workflow.ca_validation, workflow.ca_wave_scores = [], []
+        # Diagnostics across waves (history_matching_diagnostics): per-wave counts and
+        # held-out predictions, and a fixed reference sample over the original box scored
+        # with each wave's emulator -- wave 0 being the emulator the run started from.
+        workflow.ca_wave_index, workflow.ca_wave_records = 0, []
+        workflow.ca_diagnostics = bool(settings.get('diagnostics', True))
+        workflow.ca_reference_records, workflow.ca_reference_cumulative = [], None
+        if workflow.ca_diagnostics:
+            n_reference = int(settings.get('n_reference_samples', 20000))
+            lows = np.array([lo for lo, _ in simulator.parameters_range.values()])
+            highs = np.array([hi for _, hi in simulator.parameters_range.values()])
+            unit = np.random.default_rng(int(settings.get('random_seed', 0)) + 1).random(
+                (n_reference, len(lows)))
+            workflow.ca_reference_x = torch.as_tensor(lows + unit * (highs - lows),
+                                                      dtype=torch.float32)
+            workflow.ca_record_reference(0)
         n_kde = sum(spec['kind'] == 'kde' for spec in specs)
         if n_kde:
             print(f'[history matching] {n_kde} feature(s) judged against a KDE of their '
@@ -872,6 +961,8 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
       box is the NROY box (see :func:`save_refitted_emulator`), unless
       ``settings['save_refitted_emulator']`` is false.
     * the plots of :func:`plot_results`, unless ``settings['plot']`` is false.
+    * ``diagnostics.json`` and the across-wave figures (``hm_summary.png``, ``diag_*.png``) of
+      :mod:`history_matching_diagnostics`, unless ``settings['diagnostics']`` is false.
 
     ``summary.json`` also records the held-out validation: per wave and pooled, the R2 and
     RMSE of the original and the refitted emulator on the same held-out NROY runs.
@@ -945,6 +1036,16 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
     if settings.get('plot', True):
         plots = plot_results(workflow, bundle, trainer, output_dir)
 
+    diagnostics_file = None
+    if getattr(workflow, 'ca_diagnostics', False):
+        from libcuflynx.emulators import history_matching_diagnostics as diag
+        diagnostics = diag.compute_diagnostics(workflow, bundle, mins, maxs,
+                                               seed=int(settings.get('random_seed', 0)))
+        diagnostics_file = os.path.join(output_dir, 'diagnostics.json')
+        diag.save_diagnostics(diagnostics, diagnostics_file)
+        if settings.get('plot', True):
+            plots += diag.plot_diagnostics(diagnostics, output_dir)
+
     summary = {'settings': {k: v for k, v in settings.items()},
                'stop_reason': getattr(workflow, 'stop_reason', None),
                'waves': wave_summary(workflow),
@@ -955,6 +1056,7 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
                'narrowed_params_for_id': narrowed,
                'validation': validation,
                'refitted_emulator_dir': refitted_dir,
+               'diagnostics_file': diagnostics_file,
                'plots': plots}
     with open(os.path.join(output_dir, 'summary.json'), 'w') as file:
         json.dump(summary, file, indent=2)

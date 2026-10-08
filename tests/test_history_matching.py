@@ -256,7 +256,9 @@ def test_history_matching_narrows_the_box_around_the_truth(tmp_path):
                  'aortic_root.R_wave_evolution.png'):
         assert (out / name).is_file(), name
     assert json.loads((out / 'summary.json').read_text())['waves'] == summary['waves']
-    assert len(summary['plots']) == len(workflow.wave_results) + 2
+    from libcuflynx.emulators.history_matching_diagnostics import FIGURES
+    # Per-wave pair plots, one wave-evolution plot per parameter, and the diagnostics figures.
+    assert len(summary['plots']) == len(workflow.wave_results) + 2 + len(FIGURES)
     # Plotting drew from a model-unit copy; the workflow's own candidates stay scaled.
     for before, (after, _) in zip(scaled_before, workflow.wave_results):
         assert torch.equal(before, after)
@@ -298,6 +300,30 @@ def test_history_matching_narrows_the_box_around_the_truth(tmp_path):
     assert refitted.meta['x_scale'] == bundle.meta['x_scale']      # refitted in these coords
     prediction = refitted.predict(TRUTH[None, :])
     assert np.allclose(prediction, _features(TRUTH[None, :]), rtol=0.05)
+
+    # Across-wave diagnostics: written, consistent, and drawn.
+    diagnostics = json.loads((out / 'diagnostics.json').read_text())
+    assert summary['diagnostics_file'] == str(out / 'diagnostics.json')
+    reference = diagnostics['reference']
+    assert [row['wave'] for row in reference] == list(range(len(workflow.wave_results) + 1))
+    cumulative = [row['nroy_fraction_cumulative'] for row in reference]
+    assert all(b <= a + 1e-12 for a, b in zip(cumulative, cumulative[1:])), \
+        'the cumulative NROY region can only shrink'
+    # The truth's neighbourhood is a few % of the box (C within ~2+-0.3 of [1, 5], R loose).
+    assert 0.0 < cumulative[-1] < 0.3
+    assert all(0.0 < f <= 1.0 for f in reference[-1]['range_fraction'])
+    for wave in diagnostics['waves']:
+        assert (wave['n_fit'] + wave['n_held_out'] + wave['n_failed']
+                + wave['n_out_of_feature_bounds'] == wave['n_requested'])
+        decisions = wave['decisions_refitted']
+        assert sum(decisions.values()) == wave['n_held_out']
+        assert set(wave['coverage_refitted']) == {'1', '2', '3'}
+    assert len(diagnostics['drivers']) == len(workflow.wave_results)
+
+    for name in ('hm_summary.png', 'diag_error_trend.png', 'diag_coverage.png',
+                 'diag_decisions.png', 'diag_nroy_volume.png', 'diag_shrinkage.png',
+                 'diag_rule_out_drivers.png'):
+        assert (out / name).is_file(), name
 
 
 @pytest.mark.integration
@@ -459,6 +485,59 @@ def test_history_matching_applies_the_emulators_feature_bounds(tmp_path):
                                                    dtype=torch.float32))
     assert len(y) == 2 and simulator.n_out_of_feature_bounds == 1
     assert np.allclose(bundle.unscale_y(y.numpy())[:, 0], [2.0, 3.0], rtol=1e-4)
+
+
+# ---------------------------------------------------------------------- diagnostics
+
+@pytest.mark.unit
+def test_observation_sigma_per_kind():
+    from libcuflynx.emulators.history_matching_diagnostics import observation_sigma
+
+    points = np.array([1.0, 2.0, 3.0, 4.0])
+    sigma = observation_sigma([
+        {'kind': 'gaussian', 'mean': 1.0, 'var': 0.25},
+        {'kind': 'kde', 'data_points': points, 'h2': 0.1, 'disc_var': 0.0},
+        {'kind': 'ignored'}])
+    assert sigma[0] == pytest.approx(0.5)
+    assert sigma[1] == pytest.approx(np.std(points))
+    assert np.isnan(sigma[2])
+
+
+@pytest.mark.unit
+def test_coverage_and_rmse_interval():
+    from libcuflynx.emulators.history_matching_diagnostics import (_coverage,
+                                                                   _rmse_with_interval)
+    error = np.array([[0.5, 10.0], [1.5, -10.0], [2.5, 10.0], [-0.5, -10.0]])
+    var = np.ones_like(error)
+    # Feature 0: |z| = 0.5, 1.5, 2.5, 0.5 -> within 1: 2/4, 2: 3/4, 3: 4/4. Feature 1 inactive.
+    cov = _coverage(error, var, np.array([True, False]))
+    assert cov == {1: 0.5, 2: 0.75, 3: 1.0}
+    rmse, lo, hi = _rmse_with_interval(error, np.array([2.0, 10.0]),
+                                       np.random.default_rng(0))
+    assert rmse == pytest.approx([np.sqrt(np.mean(error[:, 0] ** 2)) / 2.0, 1.0])
+    assert np.all(lo <= rmse + 1e-12) and np.all(rmse <= hi + 1e-12)
+
+
+@pytest.mark.unit
+def test_rule_out_drivers_name_the_deciding_feature():
+    from libcuflynx.emulators.history_matching_diagnostics import rule_out_drivers
+
+    def mask(impl):
+        import torch
+        ordered = torch.sort(impl, dim=1, descending=True).values
+        return ordered[:, workflow.rank - 1] <= workflow.threshold
+
+    workflow = SimpleNamespace(threshold=3.0, rank=1, _create_nroy_mask=mask)
+    impl = np.array([[5.0, 1.0, 0.0],      # ruled out by feature 0
+                     [4.0, 6.0, 0.0],      # by feature 1 (its max)
+                     [1.0, 1.0, 1.0],      # kept
+                     [0.0, 0.0, 9.0]])     # by feature 2
+    shares, n_out = rule_out_drivers(workflow, impl)
+    assert n_out == 3 and shares == pytest.approx([1 / 3, 1 / 3, 1 / 3])
+    # With rank 2 the second-largest decides: only row 1 is ruled out, and by feature 0.
+    workflow.rank = 2
+    shares, n_out = rule_out_drivers(workflow, impl)
+    assert n_out == 1 and shares == pytest.approx([1.0, 0.0, 0.0])
 
 
 @pytest.mark.unit

@@ -584,7 +584,8 @@ def test_analysis_options_schema_well_formed():
         'n_waves', 'n_simulations', 'n_test_samples', 'max_retries', 'frac_nroy_stop',
         'threshold', 'rank', 'model_discrepancy_frac', 'kde_implausibility', 'scaling_factor',
         'refit_emulator_on_last_wave', 'refit_on_all_data', 'random_seed',
-        'validation_fraction', 'save_refitted_emulator', 'plot'}
+        'validation_fraction', 'save_refitted_emulator', 'diagnostics',
+        'n_reference_samples', 'plot'}
     assert analysis_options('not_a_mode') == []
     # the enabling flags match the documented user_inputs feature flags
     assert {m['enable_flag'] for m in ANALYSIS_OPTIONS.values()} == {

@@ -335,6 +335,8 @@ the autoemulate argument of the same name.
 | `random_seed` | 0 | makes candidate sampling repeatable |
 | `validation_fraction` | 0.2 | share of each wave's simulations held out of the refit, to score it (see below) |
 | `save_refitted_emulator` | true | save the refitted emulator as a bundle valid on the NROY box |
+| `diagnostics` | true | record and plot behaviour across waves (see below) |
+| `n_reference_samples` | 20000 | fixed sample used to measure the NROY volume (smallest resolvable volume: 1/this) |
 | `plot` | true | save the plots below |
 
 Some details:
@@ -401,6 +403,7 @@ Written to `<emulator_dir>/history_matching/`:
 | File | What it is |
 |---|---|
 | `summary.json` | settings, why it stopped, NROY count and fraction per wave, the held-out validation, list of plots |
+| `diagnostics.json`, `hm_summary.png`, `diag_*.png` | the across-wave diagnostics (see below) |
 | `waves.npz` | per wave: every candidate θ (model units), its per-feature implausibility and the NROY mask |
 | `simulations.npz` | every real-solver run: `theta`/`features` the emulator was fitted on (its original design included), `validation_theta`/`validation_features` the held-out runs |
 | `nroy_samples.csv` | the last wave's NROY candidates |
@@ -466,6 +469,39 @@ use_emulator: true
 emulator_settings:
   emulator_dir: <path>/history_matching/refitted_emulator
 ```
+
+### Reading a run across waves: the diagnostics
+
+With `diagnostics: true` (the default), the run records how it behaves wave by wave. It writes
+`diagnostics.json`, a one-page summary `hm_summary.png` (look at this first), and one figure
+per question:
+
+| Figure | Question | How to read it |
+|---|---|---|
+| `diag_nroy_volume.png` | How much of the prior box is still plausible? | NROY share of a **fixed** uniform sample of the original box, scored by each wave's emulator. Wave 0 is the emulator the run started from. *Cumulative*: a point ruled out by any wave stays out. Expect a drop that flattens; the flattening is the real stopping signal. |
+| `diag_shrinkage.png` | Which parameters does the data constrain? | Per parameter and wave, the NROY 5–95% range as a share of the prior range. Values that stay near 1 mark parameters the data cannot pin down. |
+| `diag_error_trend.png` | Is the emulator getting better? | Held-out RMSE divided by the observation std, original vs refitted, per feature, with 95% bootstrap intervals. Below 1, emulator error is smaller than the data noise. |
+| `diag_coverage.png` | Can its uncertainty be trusted? | Share of held-out runs within 1, 2 and 3 of the emulator's predicted σ, against the ideal 68 / 95 / 99.7% (dotted). **Below** the ideal means overconfident, which wrongly rules out good parameters. Well **above** means underconfident, which rules out too little and inflates the NROY fraction. |
+| `diag_decisions.png` | Are its decisions right? | Each held-out run's true NROY verdict is known from its simulated outputs. Bars count the emulator verdicts that are correct, **wrongly ruled out** (the dangerous kind) and wrongly kept, for the original and the refitted emulator. |
+| `diag_rule_out_drivers.png` | What is doing the ruling out? | Per wave, the share of ruled-out candidates each feature decided. One feature ruling out nearly everything often means that observation, or the emulator for it, needs checking. |
+
+The summary page also shows how each wave's simulations were used: fitted on, held out,
+outside `feature_bounds`, or failed.
+
+Why these, and not the per-wave NROY fraction or R²:
+
+* A wave's own NROY fraction is relative to the cloud it drew candidates from, which shrinks
+  every wave. That is why it climbs towards 100%. The fixed reference sample gives a volume
+  that can be compared across waves.
+* R² inside NROY is relative to the small spread of the features there, and comes from a
+  handful of points. RMSE/σ_obs means the same thing for every feature and every wave.
+
+Two caveats. The held-out runs come from the NROY region of the emulator that scored that
+wave, so the decision counts test the original and refitted emulators on plausible-looking
+points; they do not sample the ruled-out region. And per-wave metrics come from few points
+(`validation_fraction × n_simulations`), so read the error bars; raise either setting for firmer
+numbers. The reference scoring is cheap for value/std items; a KDE item adds a few seconds per
+wave for the default 20000 points.
 
 ### What to watch
 
