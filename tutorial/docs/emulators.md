@@ -22,6 +22,17 @@ the emulator instead of running the solver.
     mode — CA refuses them explicitly rather than returning something that looks plausible.
     Emulating full time series is a planned follow-up.
 
+!!! tip "The workflow at a glance"
+    1. **Train** an emulator over the `params_for_id` box (`do_emulation`). Use
+       `feature_bounds` to leave out runs a numerical artefact has corrupted.
+    2. Optionally, **history match** (`./run_history_matching.sh N`): rule out the parameter
+       regions the data excludes, and refit the emulator where the plausible (NROY) region is.
+       This leaves a narrowed params_for_id file and a **refitted emulator** valid on that
+       region, plus figures showing how much it improved.
+    3. **Use** an emulator (`use_emulator`) for calibration, sensitivity analysis, UQ or
+       identifiability. On the refitted emulator, parameter sets outside its NROY region are
+       refused automatically (`validity_domain`).
+
 ## Installation
 
 The emulator backend is [autoemulate](https://pypi.org/project/autoemulate/), an optional
@@ -72,13 +83,19 @@ emulator_settings:
   sample_type: sobol         # sobol | latin_hypercube | random
   log_scale_params: false    # space the design logarithmically (needs every min > 0)
   random_seed: 0
+  feature_bounds:            # {data_item_name: [min, max]}: leave runs outside them out of the fit
   test_fraction: 0.2         # held out and never trained on -- what R2/RMSE are measured on
   n_splits: 5                # autoemulate cross-validation folds
   n_iter: 10                 # hyper-parameter settings sampled per emulator
   min_r2: 0.9                # refuse to USE an emulator worse than this
   out_of_bounds: error       # error | warn | clip
   fd_rel_step: 1.0e-3        # step for the finite-difference gradient over the emulator
+  validity_domain: auto      # auto | nroy | none: refuse points outside a refitted emulator's NROY region
 ```
+
+The design can also be drawn in several stages (`num_stages`, `method_per_stage`, …), and
+history matching has its own block, `history_matching_settings`. See
+[History matching](#history-matching).
 
 The available `models` names come from the installed autoemulate and are discoverable in code:
 
@@ -253,6 +270,23 @@ Set `use_emulator: true` and run any of the usual scripts unchanged:
 
 Nothing else in the configuration changes. To sanity-check a result, run the same analysis with
 `use_emulator: false` and compare — that is what keeping `solver:` meaningful is for.
+
+To use the emulator **history matching refitted**, point `emulator_dir` at it and
+`params_for_id_file` at the narrowed file written next to it. The two match each other (the
+refitted emulator's box is the NROY box), and calibration or UQ is then kept inside the NROY
+region automatically. See
+[Keeping a calibration inside the region the refitted emulator is valid in](#keeping-a-calibration-inside-the-region-the-refitted-emulator-is-valid-in).
+
+```yaml
+params_for_id_file: <emulator_dir>/history_matching/<prefix>_params_for_id_nroy.csv
+use_emulator: true
+emulator_settings:
+  emulator_dir: <emulator_dir>/history_matching/refitted_emulator
+```
+
+Whatever the emulator, **check the answer with one real simulation**: run the best-fit
+parameters with `use_emulator: false`. It is the cheapest safeguard against an optimiser that
+found an emulator error rather than a fit.
 
 ## History matching
 
@@ -647,10 +681,17 @@ refuses rather than proceeding quietly:
 | History matching with an emulator that predicts no variance (e.g. `RandomForest`) | refused: implausibility needs one — retrain with a Gaussian process |
 | History matching with a data item of `std: 0` and no `model_discrepancy_frac` | refused, naming the item |
 | History matching with a weighted `poisson_MLE` / `com_poisson_MLE` / `multimodal_gaussian` item | refused, naming it: give it weight 0 in the obs_data used for history matching |
+| `feature_bounds` names a feature that is not an emulated data item | refused **before any simulation**, listing the valid names |
+| `feature_bounds` leaves fewer than 3 training runs | refused, saying how many were left |
+| `validity_domain: nroy` with an emulator that carries no NROY region | refused at setup: only an emulator refitted by history matching has one |
+| A refitted emulator asked for a point outside its NROY region (`validity_domain` on) | **not** an error: treated as a failed simulation, so the cost is infinite and an MCMC proposal is rejected |
 | `autoemulate` not installed | refused, naming the install command |
 
 An emulator is an interpolant. Outside the box it was trained in it is an extrapolation with no
-error estimate at all, which is why `out_of_bounds: error` is the default.
+error estimate at all, which is why `out_of_bounds: error` is the default. A refitted emulator
+goes further: with `validity_domain` on, it also refuses points *inside* its box but outside its
+NROY region, and it does so as a failed run, so a calibration or MCMC run carries on rather than
+stopping.
 
 ## If saving fails: `model_serialiser`
 
@@ -724,6 +765,11 @@ This costs `2M` emulator evaluations per gradient, which is a matrix multiply ap
 the Laplace identifiability analysis work normally. `do_ad` is turned off automatically, with a
 message, when `use_emulator` is set.
 
+On a refitted emulator with `validity_domain` on, a point outside the NROY region costs infinity.
+A gradient-based optimiser sees that as a wall with no direction back, and a finite-difference
+step that crosses it gives a meaningless gradient. Prefer the genetic algorithm, CMA-ES or MCMC
+there, started inside the region.
+
 ## From Python
 
 ```python
@@ -765,6 +811,24 @@ if workflow is not None:                                     # rank 0 only
 too. Note that it works in the emulator's scaled coordinates. Use `nroy_theta` and the saved
 files for values in model units.
 
+Calibrating on the refitted emulator, kept inside its NROY region:
+
+```python
+from libcuflynx.emulators.emulator_bundle import EmulatorBundle
+
+refitted_dir = "hm_out/refitted_emulator"
+inp["use_emulator"] = True
+inp["params_for_id_path"] = "hm_out/<prefix>_params_for_id_nroy.csv"
+inp["emulator_settings"] = {**inp["emulator_settings"], "emulator_dir": refitted_dir,
+                            "validity_domain": "nroy"}   # "auto" does the same here
+pid = CVS0DParamID.init_from_dict(inp)
+pid.run()
+print(pid.param_id.sim_helper.validity_report())          # how many points were refused
+
+# Or ask the emulator directly which parameter sets it is valid for:
+valid, features = EmulatorBundle.load(refitted_dir).evaluate_in_domain(thetas)
+```
+
 ## Notes
 
 * The training targets are computed through the **same code path as the cost**
@@ -777,3 +841,10 @@ files for values in model units.
   `params_for_id` entry — not on the expanded per-parameter values.
 * `params_to_change` from your protocol are held at the values they had during training. Change
   the protocol and the emulator is refused as stale.
+* The emulator carries its own settings (`emulator_metadata.json` → `settings`), and they are
+  read again when it is used, by a run whose own settings may say nothing about emulation:
+  `min_r2`, `fd_rel_step`, `out_of_bounds`, `feature_bounds` (applied by history matching to its
+  runs) and `validity_domain`. A setting in the run's own `emulator_settings` still wins.
+* A refitted emulator also carries its NROY region (`validity_domain` in the metadata: the
+  observations, threshold and rank history matching used), which is what lets it decide
+  NROY membership on its own.
