@@ -1962,6 +1962,17 @@ ANALYSIS_OPTIONS = {
             {'name': 'fd_rel_step', 'type': 'float', 'default': 1e-3, 'required': False,
              'description': ('Relative step for the finite-difference gradient over the '
                              'emulator, which is the only gradient source an emulator has.')},
+            # enum: EmulatorSimulationHelper._resolve_validity dispatches on exactly these.
+            {'name': 'validity_domain', 'type': 'enum', 'default': 'auto', 'required': False,
+             'choices': ['auto', 'none', 'nroy'],
+             'description': ('Refuse parameter sets outside the region the emulator is valid '
+                             'in. An emulator refitted by history matching carries its NROY '
+                             'region; a point outside it (outside the NROY box, or where the '
+                             'emulator\'s own implausibility exceeds the history-matching '
+                             'threshold) is treated as a failed simulation: infinite cost in '
+                             'calibration, rejected in MCMC. "auto": on when the emulator '
+                             'carries a region; "nroy": required (fails at setup if absent); '
+                             '"none": off.')},
         ],
     },
     # autoemulate's built-in HistoryMatchingWorkflow, run over an emulator trained with
@@ -2756,6 +2767,7 @@ class YamlFileParser(object):
         emulator_settings.setdefault('min_r2', 0.9)
         emulator_settings.setdefault('out_of_bounds', 'error')
         emulator_settings.setdefault('fd_rel_step', 1e-3)
+        emulator_settings.setdefault('validity_domain', 'auto')
 
         # History matching over a trained emulator. Defaults come from the schema so the two
         # cannot drift apart.

@@ -532,6 +532,56 @@ points; they do not sample the ruled-out region. And per-wave metrics come from 
 numbers. The reference scoring is cheap for value/std items; a KDE item adds a few seconds per
 wave for the default 20000 points.
 
+### Keeping a calibration inside the region the refitted emulator is valid in
+
+The refitted emulator was trained around the NROY samples. Outside the NROY region it is
+extrapolating, and an optimiser will *seek out* a spurious dip there rather than merely
+wander into it. Its bounding box (the NROY box) is not enough: the NROY region is usually a
+thin or curved shape, and most of the box's corners are far from any training run.
+
+So the refitted emulator carries its **NROY region** (`validity_domain` in its metadata:
+the observations, `threshold` and `rank` history matching used). When a calibration or UQ run
+uses it, every parameter set is checked:
+
+* inside the NROY box, **and**
+* inside the NROY region: the emulator's own implausibility at that point, from its predicted
+  mean and variance by the same rule history matching used, is within the threshold.
+
+A point that fails is treated as a **failed simulation**, the path CA already takes when a
+solver fails:
+
+* calibration: its cost is infinite, so the optimiser treats it as the worst point;
+* MCMC: its log-likelihood is −∞, so the proposal is rejected. This is the prior
+  truncated to the NROY region, the same truncation the narrowed params_for_id applies to
+  its box.
+
+No penalty of a made-up size is added, and nothing falls back to the real solver. The check
+comes from the same emulator prediction as the features, so it costs no extra emulator call,
+batched MCMC included.
+
+```yaml
+use_emulator: true
+emulator_settings:
+  emulator_dir: <emulator_dir>/history_matching/refitted_emulator
+  validity_domain: auto      # auto (default): on when the emulator carries a region
+                             # nroy: required, fails at setup if the emulator has none
+                             # none: off
+```
+
+The first refusal is printed once. At the end of a calibration or UQ run, each MPI rank
+prints how many of its parameter sets were refused. A large share, or a best point at the
+region's edge, means the optimum may lie at or beyond it. Check it with a real simulation, or
+run another wave of history matching there.
+
+Two cautions:
+
+* The region is the **final** emulator's NROY region, not the intersection over every
+  wave's emulator.
+* Gradient-based optimisers (`sp_minimize`) see an infinite cost as a wall with no direction
+  back, and a finite-difference step that crosses it gives a meaningless gradient. Prefer the
+  genetic algorithm, CMA-ES or MCMC on a refitted emulator, and start them inside the region,
+  e.g. from the narrowed params_for_id or `nroy_samples.csv`.
+
 ### What to watch
 
 * **The emulator's variance drives everything.** If the emulator is very uncertain, 3σ covers

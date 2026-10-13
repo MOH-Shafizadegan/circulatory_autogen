@@ -884,6 +884,17 @@ def _print_validation(validation, feature_labels):
         print(f'    {before:8.4f} -> {after:8.4f}   {label}')
 
 
+def _jsonable_specs(specs):
+    out = []
+    for spec in specs:
+        spec = dict(spec)
+        if 'data_points' in spec:
+            spec['data_points'] = [float(v) for v in np.asarray(spec['data_points']).ravel()]
+        out.append({key: (float(value) if isinstance(value, (np.floating, float)) else value)
+                    for key, value in spec.items()})
+    return out
+
+
 def save_refitted_emulator(workflow, bundle, trainer, nroy_mins, nroy_maxs, directory,
                            pooled, settings=None):
     """Save the emulator as the waves left it, as a bundle usable like any other.
@@ -930,6 +941,16 @@ def save_refitted_emulator(workflow, bundle, trainer, nroy_mins, nroy_maxs, dire
         'feature_nrmse': [float(v) for v in validation['nrmse']],
         'fingerprint': fingerprint(info, trainer.pid.obs_info, trainer.pid.protocol_info,
                                    trainer.pid.model_path),
+        # Where this emulator may be used: it was refitted around the NROY samples, so a
+        # calibration on it must stay inside the NROY region (see
+        # EmulatorBundle.evaluate_in_domain and emulator_settings.validity_domain).
+        'validity_domain': {
+            'kind': 'nroy',
+            'threshold': float(workflow.threshold),
+            'rank': int(workflow.rank),
+            'specs': _jsonable_specs(workflow.ca_specs),
+            'note': ('Valid where the emulator\'s own implausibility is within threshold at '
+                     'this rank, inside param_mins/param_maxs (the NROY box).')},
         'design': {'source': 'history_matching',
                    'refitted_from': trainer.output_directory(),
                    'num_waves': len(workflow.wave_results),

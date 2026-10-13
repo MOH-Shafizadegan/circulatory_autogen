@@ -218,6 +218,11 @@ emulator_settings:
   out_of_bounds: error
   # Relative step for the finite-difference gradient over the emulator
   fd_rel_step: 1.0e-3
+  # Refuse parameter sets outside the region the emulator is valid in (the NROY region an
+  # emulator refitted by history matching carries): treated as a failed simulation --
+  # infinite cost in calibration, rejected in MCMC. auto (on when the emulator has one),
+  # nroy (required), none
+  validity_domain: auto
 
 # ---- History matching (autoemulate HistoryMatchingWorkflow) ----
 # ./run_history_matching.sh <num_processors>, after training an emulator (above) with a

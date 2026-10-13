@@ -674,3 +674,140 @@ def test_a_changed_theta_still_invalidates_the_prediction(base_user_inputs, reso
     # and setting the same theta again does not re-predict
     helper.set_theta(np.full(n, 0.25)); helper.run()
     assert counting.calls == 2
+
+
+# --------------------------------------------------------------------------- validity domain
+
+class VarianceStub(LinearStub):
+    """A LinearStub that also reports a predictive variance, as a GP does. Module level so
+    joblib can pickle it into a bundle on disk."""
+
+    def __init__(self, weights, variance=1e-4):
+        super().__init__(weights)
+        self.variance = variance
+        self.calls = 0
+
+    def predict_mean_and_variance(self, x):
+        self.calls += 1
+        mean = self.predict(x)
+        return mean, np.full_like(mean, self.variance)
+
+
+def _one_parameter_bundle(validity_domain=True):
+    """theta in [0, 1], one feature = 2 * theta, observed 1.0 +- 0.1.
+
+    NROY at threshold 3: |2 theta - 1| <= 3 sqrt(0.1^2 + 1e-4), i.e. theta in about
+    [0.349, 0.651].
+    """
+    meta = {'param_entry_labels': ['p'], 'param_mins': [0.0], 'param_maxs': [1.0],
+            'param_names': [['p']], 'feature_labels': ['f'], 'feature_r2': [1.0],
+            'x_scale': {'shift': [0.0], 'span': [1.0]},
+            'y_scale': {'shift': [0.0], 'span': [1.0]}, 'fingerprint': 'stub',
+            'settings': {}}
+    if validity_domain:
+        meta['validity_domain'] = {'kind': 'nroy', 'threshold': 3.0, 'rank': 1,
+                                   'specs': [{'kind': 'gaussian', 'mean': 1.0, 'var': 0.01}]}
+    return EmulatorBundle(VarianceStub([[2.0]]), meta)
+
+
+def test_evaluate_in_domain_is_box_and_nroy_membership():
+    bundle = _one_parameter_bundle()
+    valid, features = bundle.evaluate_in_domain(np.array([[0.5], [0.64], [0.7], [0.2], [1.5]]))
+    assert valid.tolist() == [True, True, False, False, False]
+    assert features[:2, 0] == pytest.approx([1.0, 1.28])
+    assert np.all(np.isnan(features[2:]))              # 1.5 is outside the box: no raise
+
+
+def test_a_point_outside_the_nroy_region_is_a_failed_run():
+    from libcuflynx.solver_wrappers.emulator_solver_helper import SimulationHelper
+    helper = SimulationHelper('unused/dir', bundle=_one_parameter_bundle(), out_of_bounds='error')
+    assert helper.validity_active
+    helper.set_theta([0.5])
+    assert helper.run() is True and helper.last_run_outside_validity is False
+    assert helper.get_predicted_features()[0] == pytest.approx(1.0)
+    helper.set_theta([0.8])
+    assert helper.run() is False and helper.last_run_outside_validity is True
+    # Outside the box is refused the same way, not raised -- even with out_of_bounds 'error'.
+    helper.set_theta([1.5])
+    assert helper.run() is False
+    # run() is called once per sub-experiment; a parameter set is counted once.
+    helper.run()
+    assert helper.validity_report() == {'n_evaluated': 3, 'n_outside_validity': 2,
+                                        'share_outside_validity': pytest.approx(2 / 3)}
+
+
+def test_the_ensemble_path_checks_validity_in_its_single_call():
+    from libcuflynx.solver_wrappers.emulator_solver_helper import SimulationHelper
+    bundle = _one_parameter_bundle()
+    helper = SimulationHelper('unused/dir', bundle=bundle)
+    bundle.model.calls = 0
+    helper.predict_ensemble(np.array([[0.5], [0.9], [0.45], [2.0]]))
+    assert bundle.model.calls == 1
+    outcomes = []
+    for index in range(4):
+        helper.select_from_ensemble(index)
+        outcomes.append(helper.run())
+    assert outcomes == [True, False, True, False]
+    assert bundle.model.calls == 1, 'run() must reuse the ensemble prediction'
+
+
+def test_validity_domain_setting():
+    from libcuflynx.solver_wrappers.emulator_solver_helper import SimulationHelper
+    # auto: on with a domain, off without; none: off; nroy: refuses an emulator without one.
+    assert SimulationHelper('d', bundle=_one_parameter_bundle()).validity_active
+    assert not SimulationHelper('d', bundle=_one_parameter_bundle(False)).validity_active
+    off = SimulationHelper('d', bundle=_one_parameter_bundle(), validity_domain='none')
+    off.set_theta([0.9])
+    assert not off.validity_active and off.run() is True
+    with pytest.raises(ValueError, match='carries no NROY region'):
+        SimulationHelper('d', bundle=_one_parameter_bundle(False), validity_domain='nroy')
+    with pytest.raises(ValueError, match='auto, none or nroy'):
+        SimulationHelper('d', bundle=_one_parameter_bundle(), validity_domain='box')
+    # Unset: what the emulator was trained with.
+    trained_off = _one_parameter_bundle()
+    trained_off.meta['settings']['validity_domain'] = 'none'
+    assert not SimulationHelper('d', bundle=trained_off).validity_active
+
+
+def _nroy_bundle_on_disk(config, rel_std=0.02):
+    """A variance-reporting stub over the benchmark, with an NROY region around theta0.
+
+    ``rel_std`` sets the region's width: the observation std as a share of each feature.
+    """
+    bundle, obs_info, param_id_info = _write_bundle(config)
+    mins = np.asarray(param_id_info['param_mins'], dtype=float)
+    maxs = np.asarray(param_id_info['param_maxs'], dtype=float)
+    theta0 = mins + 0.5 * (maxs - mins)
+    bundle.model = VarianceStub(bundle.model.weights)
+    centre = bundle.predict(theta0)
+    bundle.meta['validity_domain'] = {
+        'kind': 'nroy', 'threshold': 3.0, 'rank': 1,
+        'specs': [{'kind': 'gaussian', 'mean': float(c), 'var': (rel_std * abs(c) + 1e-6) ** 2}
+                  for c in centre]}
+    bundle.save(config['emulator_settings']['emulator_dir'])
+    return theta0, mins, maxs
+
+
+def test_calibration_cost_is_infinite_outside_the_nroy_region(base_user_inputs, resources_dir,
+                                                              tmp_path, capsys):
+    """Through the real cost path: the refusal is the failed-simulation path, nothing else."""
+    config = _config(base_user_inputs, resources_dir, tmp_path)
+    theta0, mins, maxs = _nroy_bundle_on_disk(config)
+    engine = CVS0DParamID.init_from_dict(config).param_id
+    assert engine.sim_helper.validity_active
+
+    cost, operands, _ = engine.get_cost_obs_and_pred_from_params(theta0)
+    assert np.isfinite(cost) and operands
+
+    far = mins + 0.95 * (maxs - mins)                 # inside the box, far from theta0
+    capsys.readouterr()
+    cost, operands, _ = engine.get_cost_obs_and_pred_from_params(far)
+    assert cost == np.inf and operands == []
+    printed = capsys.readouterr().out
+    assert 'simulation failed' not in printed           # not reported as a solver failure
+    assert 'NROY region' in printed                     # but said once
+    # MCMC: -inf, i.e. rejected, on both the one-at-a-time and the batched path.
+    assert engine.get_lnlikelihood_lnprior_from_params(far) == -np.inf
+    lnpost = engine.get_lnlikelihood_lnprior_from_ensemble(np.vstack([theta0, far]))
+    assert np.isfinite(lnpost[0]) and lnpost[1] == -np.inf
+

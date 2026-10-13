@@ -301,6 +301,15 @@ def test_history_matching_narrows_the_box_around_the_truth(tmp_path):
     prediction = refitted.predict(TRUTH[None, :])
     assert np.allclose(prediction, _features(TRUTH[None, :]), rtol=0.05)
 
+    # It carries its NROY region, so a calibration on it can be kept inside: the truth is
+    # valid, a corner of the NROY box far from the data is not, and outside the box neither.
+    domain = refitted.validity_domain
+    assert domain['kind'] == 'nroy' and domain['threshold'] == settings.get('threshold', 3.0)
+    valid, features = refitted.evaluate_in_domain(
+        np.array([TRUTH, [lo[0], hi[1]], MAXS]))
+    assert valid.tolist()[0] is True and valid.tolist()[2] is False
+    assert np.allclose(features[0], _features(TRUTH[None, :])[0], rtol=0.05)
+
     # Across-wave diagnostics: written, consistent, and drawn.
     diagnostics = json.loads((out / 'diagnostics.json').read_text())
     assert summary['diagnostics_file'] == str(out / 'diagnostics.json')

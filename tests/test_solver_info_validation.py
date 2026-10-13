@@ -576,7 +576,7 @@ def test_analysis_options_schema_well_formed():
         'sample_type', 'num_stages', 'frac_per_stage', 'method_per_stage', 'weight_per_stage',
         'feature_bounds', 'log_scale_params', 'random_seed', 'test_fraction', 'n_splits',
         'n_iter', 'min_r2',
-        'out_of_bounds', 'fd_rel_step'}
+        'out_of_bounds', 'fd_rel_step', 'validity_domain'}
     # Each is a HistoryMatchingWorkflow / run_waves argument, bar model_discrepancy_frac,
     # kde_implausibility (how a KDE data_item is judged), validation_fraction and
     # save_refitted_emulator (scoring and saving the refit) and plot.
@@ -775,6 +775,8 @@ def test_closed_set_analysis_options_are_enums_with_choices():
         # -> EmulatorBundle.check_bounds. 'error' is the default deliberately: outside its
         # training box an emulator extrapolates with no error estimate at all.
         ('emulation', 'out_of_bounds'): ['error', 'warn', 'clip'],
+        # -> EmulatorSimulationHelper._resolve_validity (raises ValueError otherwise)
+        ('emulation', 'validity_domain'): ['auto', 'none', 'nroy'],
         # -> history_matching.observation_specs (raises ValueError otherwise)
         ('history_matching', 'kde_implausibility'): list(KDE_METHODS),
     }

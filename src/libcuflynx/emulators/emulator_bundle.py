@@ -404,6 +404,77 @@ class EmulatorBundle:
         return cls(model, meta, x_train=x_train, y_train=y_train,
                    validation=_load_validation(directory))
 
+    # ------------------------------------------------------------------ validity domain
+
+    @property
+    def validity_domain(self):
+        """The region this emulator may be used in, when it carries one (else ``None``).
+
+        Written by history matching into the emulator it refits (``kind: 'nroy'``): that
+        emulator was refitted around the NROY samples, and outside the NROY region it is
+        extrapolating -- which an optimiser will happily exploit.
+        """
+        return (self.meta or {}).get('validity_domain')
+
+    def predict_with_variance(self, theta):
+        """Predicted mean and variance at ``theta`` (rows), in model units.
+
+        The variance is NaN for an emulator that predicts none.
+        """
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        x = _as_backend_input(self.model, self.scale_x(theta))
+        if type(self.model).__module__.startswith('autoemulate'):
+            import torch
+            with torch.no_grad():
+                mean, var = self.model.predict_mean_and_variance(x)
+        else:
+            mean, var = self.model.predict_mean_and_variance(x)
+        mean = _as_numpy_mean(mean).reshape(len(theta), -1)
+        var = (np.full_like(mean, np.nan) if var is None
+               else _as_numpy_mean(var).reshape(len(theta), -1))
+        return mean * self._y_span + self._y_shift, var * self._y_span ** 2
+
+    def domain_implausibility(self, theta):
+        """``(in_box, deciding, features)`` for each row of ``theta``.
+
+        ``deciding`` is the implausibility history matching compares with its threshold:
+        the ``rank``-th largest over the features, from this emulator's own predicted mean
+        and variance. NaN outside the box, where nothing is predicted. ``features`` are that
+        prediction's means (NaN outside the box).
+        """
+        from libcuflynx.emulators.history_matching import implausibility_matrix
+
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        domain = self.validity_domain
+        if not domain:
+            raise ValueError('this emulator carries no validity domain; it was not refitted '
+                             'by history matching.')
+        in_box = np.all((theta >= self.param_mins) & (theta <= self.param_maxs), axis=1)
+        deciding = np.full(len(theta), np.nan)
+        features = np.full((len(theta), len(self.feature_labels)), np.nan)
+        if np.any(in_box):
+            mean, var = self.predict_with_variance(theta[in_box])
+            impl = implausibility_matrix(_domain_specs(domain), mean,
+                                         np.where(np.isfinite(var), var, 0.0))
+            rank = min(int(domain.get('rank', 1)), impl.shape[1])
+            deciding[in_box] = -np.sort(-impl, axis=1)[:, rank - 1]
+            features[in_box] = mean
+        return in_box, deciding, features
+
+    def evaluate_in_domain(self, theta):
+        """``(valid, features)`` for each row of ``theta``.
+
+        A row is valid when it lies inside the emulator's parameter box **and** inside its
+        NROY region: the emulator's own implausibility there -- from its predicted mean and
+        variance, by the same rule history matching used -- is within the saved threshold
+        at the saved rank. ``features`` are that same prediction's means (NaN for invalid
+        rows), so checking validity costs no extra emulator call.
+        """
+        in_box, deciding, features = self.domain_implausibility(theta)
+        valid = in_box & (deciding <= float(self.validity_domain['threshold']))
+        features[~valid] = np.nan
+        return valid, features
+
     def _predict_scaled(self, x_scaled):
         """The one place the emulator backend is actually called.
 
@@ -682,6 +753,17 @@ def _load_model(path_without_suffix, serialiser=None):
         f'could not load the emulator at {path}: {first_error}. It was saved with '
         f'{serialiser or "an unrecorded serialiser"}, and none of '
         f'{", ".join(_AUTO_ORDER)} could read it back.')
+
+
+def _domain_specs(domain):
+    """The saved observation specs of a validity domain, with KDE points as arrays again."""
+    specs = []
+    for spec in domain['specs']:
+        spec = dict(spec)
+        if spec.get('kind') == 'kde':
+            spec['data_points'] = np.asarray(spec['data_points'], dtype=float)
+        specs.append(spec)
+    return specs
 
 
 def _as_backend_input(model, x_scaled):

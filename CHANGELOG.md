@@ -5,6 +5,19 @@ next release; add to that section as you land a change.
 
 ## Unreleased
 
+### Added — keep calibration and UQ inside the refitted emulator's NROY region
+
+The emulator history matching refits now carries its NROY region (`validity_domain` in its
+metadata: observations, threshold, rank). `emulator_settings.validity_domain` (`auto` by
+default: on when the emulator carries a region; `nroy`: required; `none`: off) makes a
+calibration or UQ run refuse any parameter set outside the NROY box or where the emulator's own
+implausibility exceeds the threshold. A refused point takes the existing failed-simulation path,
+so it costs infinity in calibration and is rejected (log-likelihood -inf) in MCMC: no penalty
+term, no fallback to the solver. The check reuses the feature prediction, batched MCMC included.
+Refusals are printed once and counted, and each rank reports its count at the end of a
+calibration or UQ run.
+
+
 ### Fixed — history matching ignored `feature_bounds`
 
 The emulator's saved settings kept only plain values and lists, so the `feature_bounds` dict was
