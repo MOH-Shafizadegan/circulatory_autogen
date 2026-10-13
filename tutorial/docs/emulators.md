@@ -569,9 +569,43 @@ emulator_settings:
 ```
 
 The first refusal is printed once. At the end of a calibration or UQ run, each MPI rank
-prints how many of its parameter sets were refused. A large share, or a best point at the
-region's edge, means the optimum may lie at or beyond it. Check it with a real simulation, or
-run another wave of history matching there.
+prints how many of its parameter sets were refused.
+
+#### Is the best point at the edge of the region? The NROY-edge check
+
+If the true optimum lies outside the region, the optimiser cannot reach it and settles against
+the edge. Nothing in the parameter values shows that, because you cannot see where the edge is.
+So at the end of a calibration on a refitted emulator, CA checks the best point itself, prints
+a verdict, and writes `validity_edge_check.json` next to the results:
+
+```
+[emulator] NROY-edge check on the best point: edge_and_cost_falling_outward. The best point is
+at the edge of the emulator's NROY region AND the emulator's cost keeps falling just beyond it ...
+    deciding implausibility 2.97 of threshold 3
+    a 5% step leaves the region in: aortic_root/C +
+    and the emulator's cost keeps falling beyond the edge in: aortic_root/C +
+```
+
+What it looks at, at the best point:
+
+* **Margin:** the emulator's implausibility there (the value compared with the threshold)
+  against the threshold. Close to the threshold means close to the edge.
+* **Box edges:** parameters within 2% of a bound of the NROY box.
+* **Probe:** a step of 5% of the NROY-box width, each way, in every parameter. Steps that
+  leave the region show *which* parameters the edge is close in, and in which direction.
+* **Cost beyond the edge:** for a step that leaves the region but stays in the box, the
+  emulator's cost there, with the check switched off for that one evaluation. Lower than the
+  best cost means the cost is still falling across the edge.
+
+| Verdict | Meaning | What to do |
+|---|---|---|
+| `interior` | well inside the region; it did not constrain the result | nothing beyond the usual real-simulation check |
+| `near_edge` | close to the edge; the region may be constraining the result | check the best fit with a real simulation (`use_emulator: false`) |
+| `edge_and_cost_falling_outward` | at the edge, and the cost keeps falling beyond it: the optimum very likely lies outside | don't rely on the result. Check with real simulations, or run another history-matching wave with a wider region (larger `threshold` or `model_discrepancy_frac`) |
+
+The cost beyond the edge comes from the emulator *extrapolating*, so treat it as a warning sign,
+not a value. The check costs about two emulator calls per parameter, runs only on rank 0, and
+its probes are not counted among the run's refusals.
 
 Two cautions:
 

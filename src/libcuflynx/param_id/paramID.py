@@ -586,6 +586,7 @@ class CVS0DParamID():
         self._check_info_available()
         self.param_id.run()
         report_validity_refusals(getattr(self.param_id, 'sim_helper', None), 'calibration')
+        self._check_best_point_against_validity_domain()
 
         # Some execution paths (or older optimiser flows) can finish without writing
         # the per-experiment full output dumps. Ensure they exist for downstream
@@ -614,6 +615,29 @@ class CVS0DParamID():
                 print(f"[param_id] WARNING: failed to write all-outputs npz dumps: {e}")
             except Exception:
                 pass
+
+    def _check_best_point_against_validity_domain(self):
+        """Say whether the best point sits at the edge of the emulator's NROY region.
+
+        Only when that region is in force (an emulator refitted by history matching, with
+        validity_domain on), and only on rank 0, which holds the best point; it calls the
+        emulator alone, so no other rank has to take part. A check that cannot run is
+        reported and skipped -- it must never cost the calibration its result.
+        """
+        if getattr(self, 'rank', 0) != 0:
+            return None
+        best = getattr(self.param_id, 'best_param_vals', None)
+        if best is None:
+            return None
+        try:
+            from libcuflynx.emulators.validity_edge_check import (check_best_point,
+                                                                  report_edge_check)
+            result = check_best_point(self.param_id, best)
+            report_edge_check(result, getattr(self.param_id, 'output_dir', None))
+            return result
+        except Exception as error:                       # pragma: no cover - defensive
+            print(f'[emulator] the NROY-edge check on the best point could not run: {error}')
+            return None
 
     def run_UQ(self, UQ_options=None, mcmc_options=None):
         """Run uncertainty quantification (MCMC) on **this** object.

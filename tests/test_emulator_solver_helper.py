@@ -811,3 +811,92 @@ def test_calibration_cost_is_infinite_outside_the_nroy_region(base_user_inputs, 
     lnpost = engine.get_lnlikelihood_lnprior_from_ensemble(np.vstack([theta0, far]))
     assert np.isfinite(lnpost[0]) and lnpost[1] == -np.inf
 
+
+# --------------------------------------------------------------------------- NROY-edge check
+
+def _edge_point(engine, theta0, far):
+    """A point just inside the NROY region on the segment from theta0 towards ``far``."""
+    bundle = engine.sim_helper.bundle
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        valid, _ = bundle.evaluate_in_domain((theta0 + mid * (far - theta0))[None, :])
+        lo, hi = (mid, hi) if valid[0] else (lo, mid)
+    return theta0 + lo * (far - theta0)
+
+
+def test_a_best_point_well_inside_the_region_is_reported_interior(
+        base_user_inputs, resources_dir, tmp_path):
+    from libcuflynx.emulators.validity_edge_check import check_best_point
+    config = _config(base_user_inputs, resources_dir, tmp_path)
+    theta0, _, _ = _nroy_bundle_on_disk(config, rel_std=1.0)       # a roomy region
+    engine = CVS0DParamID.init_from_dict(config).param_id
+    result = check_best_point(engine, theta0)
+    assert result['verdict'] == 'interior'
+    assert result['deciding_implausibility'] == pytest.approx(0.0, abs=1e-6)
+    assert result['edge_directions'] == [] and result['box_edges'] == []
+
+
+def test_a_best_point_at_the_region_edge_is_reported_with_its_direction(
+        base_user_inputs, resources_dir, tmp_path):
+    from libcuflynx.emulators.validity_edge_check import check_best_point
+    config = _config(base_user_inputs, resources_dir, tmp_path)
+    theta0, mins, maxs = _nroy_bundle_on_disk(config)
+    engine = CVS0DParamID.init_from_dict(config).param_id
+    far = theta0.copy()
+    far[0] = maxs[0]                                    # out along the first parameter
+    edge = _edge_point(engine, theta0, far)
+    helper = engine.sim_helper
+    counts = (helper.n_evaluated, helper.n_outside_validity)
+
+    result = check_best_point(engine, edge)
+    assert result['verdict'] in ('near_edge', 'edge_and_cost_falling_outward')
+    assert result['margin_fraction'] > 0.9               # just inside: implausibility ~ threshold
+    label = result['param_labels'][0]
+    assert f'{label} +' in result['edge_directions']     # the edge is that way
+    # The probes went to the emulator directly: the run's refusal counts are untouched.
+    assert (helper.n_evaluated, helper.n_outside_validity) == counts
+    assert helper.validity_active
+
+
+def test_a_cost_still_falling_beyond_the_edge_is_flagged(base_user_inputs, resources_dir,
+                                                         tmp_path, monkeypatch):
+    from libcuflynx.emulators import validity_edge_check as check
+    config = _config(base_user_inputs, resources_dir, tmp_path)
+    theta0, mins, maxs = _nroy_bundle_on_disk(config)
+    engine = CVS0DParamID.init_from_dict(config).param_id
+    far = theta0.copy()
+    far[0] = maxs[0]
+    edge = _edge_point(engine, theta0, far)
+    # The emulator's cost: the best point costs 1, every point beyond the edge less.
+    monkeypatch.setattr(check, '_emulator_cost',
+                        lambda engine, helper, theta: 1.0 if np.allclose(theta, edge) else 0.5)
+    result = check.check_best_point(engine, edge)
+    assert result['verdict'] == 'edge_and_cost_falling_outward'
+    assert f'{result["param_labels"][0]} +' in result['cost_falling_directions']
+    assert 'very likely lies outside' in result['message']
+
+
+def test_the_calibration_reports_the_edge_check_and_saves_it(base_user_inputs, resources_dir,
+                                                             tmp_path, capsys):
+    import json
+    config = _config(base_user_inputs, resources_dir, tmp_path)
+    theta0, mins, maxs = _nroy_bundle_on_disk(config)
+    pid = CVS0DParamID.init_from_dict(config)
+    far = theta0.copy()
+    far[0] = maxs[0]
+    pid.param_id.best_param_vals = _edge_point(pid.param_id, theta0, far)
+    capsys.readouterr()
+    result = pid._check_best_point_against_validity_domain()
+    printed = capsys.readouterr().out
+    assert 'NROY-edge check on the best point' in printed
+    saved = json.load(open(os.path.join(pid.param_id.output_dir, 'validity_edge_check.json')))
+    assert saved['verdict'] == result['verdict'] != 'interior'
+
+
+def test_no_edge_check_without_a_validity_domain(base_user_inputs, resources_dir, tmp_path):
+    from libcuflynx.emulators.validity_edge_check import check_best_point
+    config = _config(base_user_inputs, resources_dir, tmp_path)
+    _write_bundle(config)                                # an ordinary emulator: no region
+    engine = CVS0DParamID.init_from_dict(config).param_id
+    assert check_best_point(engine, np.asarray(engine.param_id_info['param_mins']) * 1.5) is None

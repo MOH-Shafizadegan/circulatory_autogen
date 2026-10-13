@@ -17,6 +17,12 @@ term, no fallback to the solver. The check reuses the feature prediction, batche
 Refusals are printed once and counted, and each rank reports its count at the end of a
 calibration or UQ run.
 
+At the end of a calibration on such an emulator, an NROY-edge check reports whether the best
+point sits at the region's edge, which a user cannot see from the parameter values. It looks at
+the implausibility margin, the NROY-box edges, a ±5% probe per parameter (showing which
+parameters and directions leave the region) and the emulator's cost just beyond the edge. It
+prints a verdict (`interior`, `near_edge`, `edge_and_cost_falling_outward`) and writes
+`validity_edge_check.json`.
 
 ### Fixed — history matching ignored `feature_bounds`
 
