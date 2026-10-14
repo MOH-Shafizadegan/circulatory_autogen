@@ -1923,6 +1923,18 @@ ANALYSIS_OPTIONS = {
                              'above 1 raises them to that power, concentrating harder on '
                              'the worst regions and covering fewer of them. Ignored by the '
                              'space-filling methods, which have no scores.')},
+            # dict: {data_item_name: [min, max]}, null for an open side. Validated against the
+            # emulated features by emulator_trainer.parse_feature_bounds.
+            {'name': 'feature_bounds', 'type': 'dict', 'default': None, 'required': False,
+             'description': ('Valid range per feature, {data_item_name: [min, max]} (null for '
+                             'an open side): training runs with any feature outside its range '
+                             'are left out of the fit and its held-out split -- for runs a '
+                             'numerical artefact has corrupted, e.g. a heart rate doubled by '
+                             'a mis-detected peak. They stay in training_data.npz, so '
+                             'reuse_samples can re-filter without simulating again, and '
+                             'history matching applies the same bounds to its runs. Base the '
+                             'range on what is physically possible, not on the observed '
+                             'data.')},
             {'name': 'log_scale_params', 'type': 'bool', 'default': False, 'required': False,
              'description': ('Space the design logarithmically in each parameter. Worth setting '
                              'when a bound spans decades; requires every min to be positive.')},
@@ -1959,6 +1971,104 @@ ANALYSIS_OPTIONS = {
                              'length|period>" or "<shape>.from"/"<shape>.to". Training samples '
                              'each over its range; a run using the emulator reads its value from '
                              'its own obs_data. Unlisted BCs stay fixed at their trained values.')},
+            # enum: EmulatorSimulationHelper._resolve_validity dispatches on exactly these.
+            {'name': 'validity_domain', 'type': 'enum', 'default': 'auto', 'required': False,
+             'choices': ['auto', 'none', 'nroy'],
+             'description': ('Refuse parameter sets outside the region the emulator is valid '
+                             'in. An emulator refitted by history matching carries its NROY '
+                             'region; a point outside it (outside the NROY box, or where the '
+                             'emulator\'s own implausibility exceeds the history-matching '
+                             'threshold) is treated as a failed simulation: infinite cost in '
+                             'calibration, rejected in MCMC. "auto": on when the emulator '
+                             'carries a region; "nroy": required (fails at setup if absent); '
+                             '"none": off.')},
+        ],
+    },
+    # autoemulate's built-in HistoryMatchingWorkflow, run over an emulator trained with
+    # do_emulation. Every option is a HistoryMatchingWorkflow / run_waves argument of the
+    # same name, except model_discrepancy_frac -- see emulators/history_matching.py.
+    'history_matching': {
+        'label': 'History matching (emulator-based)',
+        'enable_flag': 'do_history_matching',
+        'options_key': 'history_matching_settings',
+        'options': [
+            {'name': 'n_waves', 'type': 'int', 'default': 5, 'required': False,
+             'description': 'Maximum number of history-matching waves.'},
+            {'name': 'n_simulations', 'type': 'int', 'default': 50, 'required': False,
+             'description': ('Truth-model simulations run per wave, drawn from the NROY '
+                             'candidates, and used to refit the emulator.')},
+            {'name': 'n_test_samples', 'type': 'int', 'default': 10000, 'required': False,
+             'description': ('Candidate parameter sets scored with the emulator per wave; the '
+                             'NROY ones are what n_simulations are drawn from.')},
+            {'name': 'max_retries', 'type': 'int', 'default': 3, 'required': False,
+             'description': ('Times a wave redraws n_test_samples candidates while trying to '
+                             'find n_simulations NROY ones before the workflow stops.')},
+            {'name': 'frac_nroy_stop', 'type': 'float', 'default': 0.9, 'required': False,
+             'description': ('Stop once the fraction of a wave\'s candidates that are NROY '
+                             'exceeds this: another wave would rule out little more.')},
+            {'name': 'threshold', 'type': 'float', 'default': 3.0, 'required': False,
+             'description': ('Implausibility cut-off: a parameter set is ruled out when its '
+                             'rank-th largest per-feature implausibility exceeds this.')},
+            {'name': 'rank', 'type': 'int', 'default': 1, 'required': False,
+             'description': ('Which largest implausibility is compared to threshold: 1 is the '
+                             'maximum over features (strictest), 2 tolerates one feature '
+                             'failing, and so on.')},
+            {'name': 'model_discrepancy_frac', 'type': 'float', 'default': 0.0,
+             'required': False,
+             'description': ('Model-discrepancy standard deviation as a fraction of each '
+                             'observed value; its square is added to the observation '
+                             'variance in the implausibility denominator.')},
+            # enum: history_matching.observation_specs dispatches on exactly these.
+            {'name': 'kde_implausibility', 'type': 'enum', 'default': 'hdr', 'required': False,
+             'choices': ['hdr', 'likelihood_ratio'],
+             'description': ('How a kernel_density_estimation data_item (judged against a '
+                             'KDE of its data_points, widened by the emulator variance) '
+                             'becomes an implausibility. "hdr": the sigma-equivalent of the '
+                             'probability of the region denser than the prediction, so '
+                             'threshold 3 means "outside the densest 99.7%" for any shape '
+                             'and a minor mode with real mass stays plausible. '
+                             '"likelihood_ratio": sqrt(2 * log(peak density / density at '
+                             'the prediction)), relative to the tallest mode.')},
+            {'name': 'scaling_factor', 'type': 'float', 'default': 0.1, 'required': False,
+             'description': ('Cloud sampling around the previous NROY points uses a Gaussian '
+                             'whose std is this fraction of the NROY range.')},
+            {'name': 'refit_emulator_on_last_wave', 'type': 'bool', 'default': True,
+             'required': False,
+             'description': 'Refit the emulator after the final wave as well.'},
+            {'name': 'refit_on_all_data', 'type': 'bool', 'default': True, 'required': False,
+             'description': ('Refit on every simulation so far (including the emulator\'s '
+                             'original training design) rather than only the latest wave.')},
+            {'name': 'random_seed', 'type': 'int', 'default': 0, 'required': False,
+             'description': 'Seed for candidate sampling, so a run is repeatable.'},
+            {'name': 'validation_fraction', 'type': 'float', 'default': 0.2,
+             'required': False,
+             'description': ('Fraction of each wave\'s simulations held out of the refit and '
+                             'used to score the original and the refitted emulator on the '
+                             'same NROY runs (per wave and pooled, in summary.json). 0 '
+                             'disables the check, and leaves a saved refitted emulator '
+                             'unvalidated.')},
+            {'name': 'save_refitted_emulator', 'type': 'bool', 'default': True,
+             'required': False,
+             'description': ('Save the emulator as the waves left it to '
+                             'history_matching/refitted_emulator, as a normal bundle whose '
+                             'box is the NROY box: use it with the narrowed params_for_id '
+                             'file and emulator_dir pointing there.')},
+            {'name': 'diagnostics', 'type': 'bool', 'default': True, 'required': False,
+             'description': ('Record and plot how the run behaves across waves: held-out '
+                             'emulator error relative to the observation std, uncertainty '
+                             'coverage and NROY verdicts against the truth (original vs '
+                             'refitted), the NROY volume and per-parameter shrinkage on a '
+                             'fixed reference sample, and which features rule candidates '
+                             'out. Written to diagnostics.json, hm_summary.png and '
+                             'diag_*.png.')},
+            {'name': 'n_reference_samples', 'type': 'int', 'default': 20000,
+             'required': False,
+             'description': ('Size of the fixed sample, uniform over the original box, that '
+                             'each wave\'s emulator scores to measure the NROY volume. The '
+                             'smallest volume it can resolve is 1/n_reference_samples.')},
+            {'name': 'plot', 'type': 'bool', 'default': True, 'required': False,
+             'description': ('Save autoemulate\'s plots: a pair plot of each wave\'s NROY '
+                             'candidates, and each parameter\'s NROY distribution by wave.')},
         ],
     },
 }
@@ -2658,6 +2768,7 @@ class YamlFileParser(object):
         emulator_settings.setdefault('method_per_stage', None)
         emulator_settings.setdefault('weight_per_stage', None)
         emulator_settings.setdefault('log_scale_params', False)
+        emulator_settings.setdefault('feature_bounds', None)
         emulator_settings.setdefault('random_seed', 0)
         emulator_settings.setdefault('test_fraction', 0.2)
         emulator_settings.setdefault('n_splits', 5)
@@ -2678,6 +2789,18 @@ class YamlFileParser(object):
                     f"emulator_settings.{name} has been replaced by emulated_params_to_change: "
                     f"list each boundary condition to emulate as {{key: {{range: [min, max]}}}}.")
             emulator_settings.pop(name, None)
+        emulator_settings.setdefault('validity_domain', 'auto')
+
+        # History matching over a trained emulator. Defaults come from the schema so the two
+        # cannot drift apart.
+        if 'do_history_matching' not in inp_data_dict.keys():
+            inp_data_dict['do_history_matching'] = False
+        if inp_data_dict.get('history_matching_settings') is None:
+            inp_data_dict['history_matching_settings'] = {}
+        for option in ANALYSIS_OPTIONS['history_matching']['options']:
+            inp_data_dict['history_matching_settings'].setdefault(option['name'],
+                                                                  option['default'])
+
         # Parse optimiser_options - this is the new unified way to specify options
         # Handle backwards compatibility: if ga_options or debug_ga_options is specified, merge into optimiser_options
         if 'optimiser_options' not in inp_data_dict.keys():

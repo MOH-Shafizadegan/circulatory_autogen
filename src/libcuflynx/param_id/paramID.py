@@ -230,6 +230,28 @@ _as_casadi_column = casadi_backend.as_casadi_column
 PARAM_ID_MODEL_TYPES = ('cellml', 'python', 'casadi_python', 'aadc_python', 'external_python')
 
 
+def report_validity_refusals(sim_helper, stage):
+    """Print how many points an emulator refused for lying outside its validity domain.
+
+    Per rank, and only when something was refused: the counts are this process's share of
+    the evaluations, and summing them would need a collective that not every rank reaches
+    at the same point of an MCMC run. A large share means the optimiser or sampler kept
+    pushing out of the region -- the answer may lie at or beyond its edge.
+    """
+    report = getattr(sim_helper, 'validity_report', lambda: None)()
+    if not report or not report['n_outside_validity']:
+        return
+    try:
+        from libcuflynx.utilities.mpi_utils import get_MPI
+        rank = get_MPI().COMM_WORLD.Get_rank()
+    except Exception:                                    # pragma: no cover - no MPI at all
+        rank = 0
+    print(f'[emulator] {stage}, rank {rank}: {report["n_outside_validity"]} of '
+          f'{report["n_evaluated"]} parameter set(s) ({100 * report["share_outside_validity"]:.1f}%) '
+          f'were outside the emulator\'s NROY region and refused (infinite cost). If the '
+          f'best point sits at the region\'s edge, the optimum may lie beyond it.')
+
+
 class CVS0DParamID():
     """Parameter identification (calibration) for a 0D CVS model.
 
@@ -563,6 +585,8 @@ class CVS0DParamID():
         """
         self._check_info_available()
         self.param_id.run()
+        report_validity_refusals(getattr(self.param_id, 'sim_helper', None), 'calibration')
+        self._check_best_point_against_validity_domain()
 
         # Some execution paths (or older optimiser flows) can finish without writing
         # the per-experiment full output dumps. Ensure they exist for downstream
@@ -592,6 +616,29 @@ class CVS0DParamID():
             except Exception:
                 pass
 
+    def _check_best_point_against_validity_domain(self):
+        """Say whether the best point sits at the edge of the emulator's NROY region.
+
+        Only when that region is in force (an emulator refitted by history matching, with
+        validity_domain on), and only on rank 0, which holds the best point; it calls the
+        emulator alone, so no other rank has to take part. A check that cannot run is
+        reported and skipped -- it must never cost the calibration its result.
+        """
+        if getattr(self, 'rank', 0) != 0:
+            return None
+        best = getattr(self.param_id, 'best_param_vals', None)
+        if best is None:
+            return None
+        try:
+            from libcuflynx.emulators.validity_edge_check import (check_best_point,
+                                                                  report_edge_check)
+            result = check_best_point(self.param_id, best)
+            report_edge_check(result, getattr(self.param_id, 'output_dir', None))
+            return result
+        except Exception as error:                       # pragma: no cover - defensive
+            print(f'[emulator] the NROY-edge check on the best point could not run: {error}')
+            return None
+
     def run_UQ(self, UQ_options=None, mcmc_options=None):
         """Run uncertainty quantification (MCMC) on **this** object.
 
@@ -618,6 +665,7 @@ class CVS0DParamID():
         elif UQ_options is not None:
             mcmc_object._init_mcmc(UQ_options, DEBUG=self.DEBUG)
         mcmc_object.run()
+        report_validity_refusals(getattr(mcmc_object, 'sim_helper', None), 'UQ')
 
     def run_mcmc(self):
         """Deprecated alias of :meth:`run_UQ`, kept so existing scripts keep working."""
@@ -2114,7 +2162,9 @@ class ParamID():
                                            # None -> the helper takes what the emulator was
                                            # trained with (see _use_time_setting).
                                            out_of_bounds=self.emulator_settings.get(
-                                               'out_of_bounds'))
+                                               'out_of_bounds'),
+                                           validity_domain=self.emulator_settings.get(
+                                               'validity_domain'))
         return helper_cls
 
     def _configure_emulator(self):
@@ -2517,8 +2567,12 @@ class ParamID():
         )
 
         if not sim_success:
-            print('simulation failed with params...')
-            print(param_vals)
+            # An emulator refusing a point outside its validity domain takes this same path
+            # (infinite cost) but is not a failed simulation, and is counted rather than
+            # printed -- an optimiser can propose thousands of them.
+            if not getattr(self.sim_helper, 'last_run_outside_validity', False):
+                print('simulation failed with params...')
+                print(param_vals)
             return np.inf, [], []
 
         # Rebuild flat operands_outputs_list indexed by cumulative subexp_count,

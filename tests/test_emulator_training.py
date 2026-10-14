@@ -768,3 +768,125 @@ def test_the_single_stage_default_is_unchanged(
     assert trainer.sampling_stages == [
         {'method': 'sobol', 'num_samples': 24, 'weight': 1.0}]
     assert trainer.design().shape[0] == 24
+
+
+# ---------------------------------------------------------------------- feature_bounds
+
+@pytest.mark.unit
+def test_feature_bounds_are_parsed_and_checked():
+    from libcuflynx.emulators.emulator_trainer import parse_feature_bounds
+
+    labels = ['hr', 'sbp']
+    assert parse_feature_bounds(None, labels) == {}
+    assert parse_feature_bounds({}, labels) == {}
+    assert parse_feature_bounds({'hr': [30, 120], 'sbp': [None, 200]}, labels) == \
+        {'hr': (30.0, 120.0), 'sbp': (None, 200.0)}
+    # Both sides open is no bound at all.
+    assert parse_feature_bounds({'hr': [None, None]}, labels) == {}
+    with pytest.raises(ValueError, match=r"'heart_rate'.*\['hr', 'sbp'\]"):
+        parse_feature_bounds({'heart_rate': [30, 120]}, labels)
+    with pytest.raises(ValueError, match='min must be below max'):
+        parse_feature_bounds({'hr': [120, 30]}, labels)
+    with pytest.raises(ValueError, match=r'\[min, max\]'):
+        parse_feature_bounds({'hr': 120}, labels)
+    with pytest.raises(ValueError, match='mapping'):
+        parse_feature_bounds([30, 120], labels)
+
+
+@pytest.mark.unit
+def test_feature_bounds_mask_keeps_whole_rows_inside_every_bound():
+    from libcuflynx.emulators.emulator_trainer import feature_bounds_mask
+
+    y = np.array([[70.0, 120.0],     # fine
+                  [136.0, 118.0],    # hr doubled
+                  [68.0, 250.0],     # sbp too high
+                  [20.0, 400.0],     # both
+                  [120.0, 90.0]])    # on the closed upper bound: kept
+    keep, report = feature_bounds_mask(y, ['hr', 'sbp'],
+                                       {'hr': (30.0, 120.0), 'sbp': (None, 200.0)})
+    assert keep.tolist() == [True, False, False, False, True]
+    assert report == {'hr': {'below': 1, 'above': 1}, 'sbp': {'below': 0, 'above': 2}}
+
+
+@pytest.mark.unit
+def test_a_misspelled_feature_bound_is_refused_before_any_simulation(
+        base_user_inputs, resources_dir, tmp_path):
+    infos = _benchmark_infos(base_user_inputs, resources_dir, tmp_path)
+    with pytest.raises(ValueError, match='not an emulated feature'):
+        _stub_trainer(tmp_path / 'emulator', *infos, feature_bounds={'no_such_item': [0, 1]})
+
+
+@pytest.mark.unit
+def test_runs_outside_feature_bounds_are_left_out_of_the_fit_but_kept_on_disk(
+        base_user_inputs, resources_dir, tmp_path, monkeypatch, capsys):
+    """Through train() itself, on the reuse path: the fit sees only in-bound rows, while
+    training_data.npz keeps every run so different bounds can be tried without simulating."""
+    from libcuflynx.emulators.emulator_bundle import TRAINING_DATA_FILE
+
+    infos = _benchmark_infos(base_user_inputs, resources_dir, tmp_path)
+    obs_info = infos[0]
+    labels = emulated_feature_labels(obs_info)
+    directory = tmp_path / 'emulator'
+    _write_previous_bundle(directory, *infos, num_samples=10)
+    path = directory / TRAINING_DATA_FILE
+    with np.load(path) as data:
+        x_all, y_all = data['x_train'], data['y_train'].copy()
+    y_all[[2, 7], 0] = 1e6            # two runs a numerical artefact has corrupted
+    np.savez(path, x_train=x_all, y_train=y_all)
+    upper = float(np.max(np.delete(y_all[:, 0], [2, 7]))) * 2
+
+    seen = {}
+
+    def fake_fit(x, y, space_filling=None):
+        seen['x'], seen['y'] = x, y
+        validation = {key: [0.99] * len(labels) for key in
+                      ('r2', 'rmse', 'mae', 'bias', 'max_abs_error', 'nrmse')}
+        validation.update({'theta': x[:2], 'y_true': y[:2], 'y_pred': y[:2]})
+        return (_LinearFit(), validation, 'LinearStub',
+                EmulatorBundle.make_scale(x), EmulatorBundle.make_scale(y))
+
+    monkeypatch.setattr('libcuflynx.emulators.emulator_trainer.require_autoemulate',
+                        lambda: None)
+    trainer = _stub_trainer(directory, *infos, reuse_samples=True,
+                            feature_bounds={labels[0]: [None, upper]})
+    monkeypatch.setattr(trainer, 'fit', fake_fit)
+    # Parameter defaults come from a live solver, which this stub has none of.
+    monkeypatch.setattr(trainer, '_baseline_snapshot', lambda: {})
+    # Provenance reads the live engine's model type and solver, which the stub lacks.
+    monkeypatch.setattr('libcuflynx.emulators.emulator_trainer._provenance', lambda pid: {})
+    bundle = trainer.train()
+    if trainer.rank != 0:
+        return
+
+    assert len(seen['y']) == 8 and np.all(seen['y'][:, 0] <= upper)
+    assert np.allclose(seen['x'], np.delete(x_all, [2, 7], axis=0))
+    design = bundle.meta['design']
+    assert design['num_out_of_feature_bounds'] == 2 and design['num_used'] == 8
+    assert design['out_of_feature_bounds_by_feature'][labels[0]] == {'below': 0, 'above': 2}
+    assert design['feature_bounds'] == {labels[0]: [None, upper]}
+    with np.load(path) as data:                       # every run still on disk
+        assert len(data['y_train']) == 10
+    assert '2/10 run(s) outside the bounds' in capsys.readouterr().out
+
+    # The bounds must survive the round trip through disk in the saved *settings*, which is
+    # where history matching reads them -- a dict json-safe-ified away there filtered nothing.
+    from libcuflynx.emulators.history_matching import bundle_feature_bounds
+    reloaded = EmulatorBundle.load(str(directory))
+    assert reloaded.meta['settings']['feature_bounds'] == {labels[0]: [None, upper]}
+    assert bundle_feature_bounds(reloaded) == {labels[0]: (None, upper)}
+
+
+@pytest.mark.unit
+def test_feature_bounds_that_leave_too_few_runs_are_refused(
+        base_user_inputs, resources_dir, tmp_path, monkeypatch):
+    infos = _benchmark_infos(base_user_inputs, resources_dir, tmp_path)
+    labels = emulated_feature_labels(infos[0])
+    directory = tmp_path / 'emulator'
+    _write_previous_bundle(directory, *infos, num_samples=6)
+    monkeypatch.setattr('libcuflynx.emulators.emulator_trainer.require_autoemulate',
+                        lambda: None)
+    trainer = _stub_trainer(directory, *infos, reuse_samples=True,
+                            feature_bounds={labels[0]: [-2.0, -1.0]})
+    if trainer.rank == 0:
+        with pytest.raises(ValueError, match='leaves 0 of 6'):
+            trainer.train()

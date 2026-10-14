@@ -127,6 +127,12 @@ class EmulatorTrainer:
         self.rank = self.comm.Get_rank() if self.comm is not None else 0
         self.num_procs = self.comm.Get_size() if self.comm is not None else 1
         self._check_observables_are_scalar()
+        # Checked here, before a single simulation is paid for: a misspelled feature name
+        # found after the training runs would waste all of them.
+        # Only when bounds are given: the feature labels need the full obs_info, which a
+        # trainer without feature_bounds should not be made to provide.
+        if self.settings.get('feature_bounds'):
+            parse_feature_bounds(self.settings['feature_bounds'], self.feature_labels)
 
     # ------------------------------------------------------------------ construction
 
@@ -694,8 +700,31 @@ class EmulatorTrainer:
                            # So provenance never has to be read as "presumably simulated here".
                            'reused_samples': False}
 
+        # Runs whose features fall outside the user's feature_bounds are left out of the fit
+        # (and its held-out split). They stay in training_data.npz, so reuse_samples can
+        # re-filter with different bounds without simulating again.
+        x_fit, y_fit = x, y
+        bounds = parse_feature_bounds(self.settings.get('feature_bounds'), self.feature_labels)
+        if bounds:
+            keep, report = feature_bounds_mask(y, self.feature_labels, bounds)
+            design_meta['feature_bounds'] = {label: list(pair) for label, pair in bounds.items()}
+            design_meta['num_out_of_feature_bounds'] = int(np.sum(~keep))
+            design_meta['out_of_feature_bounds_by_feature'] = report
+            _print_feature_bounds_report(report, int(np.sum(~keep)), len(y))
+            if np.sum(keep) < 3:
+                raise ValueError(
+                    f'emulator_settings.feature_bounds leaves {int(np.sum(keep))} of {len(y)} '
+                    f'training run(s), and at least 3 are needed to fit and hold out a test '
+                    f'set. Check the bounds against the simulated features (all runs are in '
+                    f'{os.path.join(self.output_directory(), TRAINING_DATA_FILE)} once saved), '
+                    f'or widen them.')
+            x_fit, y_fit = x[keep], y[keep]
+            if space_filling is not None:
+                space_filling = np.asarray(space_filling)[keep]
+            design_meta['num_used'] = int(np.sum(keep))
+
         model, validation, model_name, x_scale, y_scale = self.fit(
-            x, y, space_filling=space_filling)
+            x_fit, y_fit, space_filling=space_filling)
         bc_inputs = self.bc_inputs
         box_mins, box_maxs = self.input_box()
         meta = {
@@ -778,6 +807,68 @@ class EmulatorTrainer:
 
 
 # ---------------------------------------------------------------------- helpers
+
+def parse_feature_bounds(feature_bounds, feature_labels):
+    """``emulator_settings.feature_bounds`` checked and normalised to ``{label: (lo, hi)}``.
+
+    Keys are data_item names (the emulator's feature labels); each value is ``[lo, hi]``, where
+    either may be ``None`` (or omitted as ``null``) for an open side. An empty or missing
+    setting gives ``{}`` -- no filtering. Raises, naming the valid labels, on an unknown
+    feature, and on a malformed or inverted pair.
+    """
+    if not feature_bounds:
+        return {}
+    if not isinstance(feature_bounds, dict):
+        raise ValueError(f'emulator_settings.feature_bounds must be a mapping of data_item '
+                         f'name to [min, max], got {type(feature_bounds).__name__}.')
+    labels = [str(label) for label in feature_labels]
+    parsed = {}
+    for name, pair in feature_bounds.items():
+        if str(name) not in labels:
+            raise ValueError(f'emulator_settings.feature_bounds names {name!r}, which is not an '
+                             f'emulated feature. The features are the data_item names: '
+                             f'{labels}.')
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError(f'emulator_settings.feature_bounds[{name!r}] must be [min, max] '
+                             f'(null for an open side), got {pair!r}.')
+        lo, hi = (None if v is None else float(v) for v in pair)
+        if lo is None and hi is None:
+            continue
+        if lo is not None and hi is not None and not lo < hi:
+            raise ValueError(f'emulator_settings.feature_bounds[{name!r}] is [{lo}, {hi}]; '
+                             f'min must be below max.')
+        parsed[str(name)] = (lo, hi)
+    return parsed
+
+
+def feature_bounds_mask(y, feature_labels, bounds):
+    """Which rows of ``y`` lie within ``bounds``; returns ``(keep, report)``.
+
+    ``bounds`` is :func:`parse_feature_bounds` output. A row is kept only if every bounded
+    feature is inside its closed interval -- a multi-output emulator needs whole rows.
+    ``report`` counts, per bounded feature, the runs below and above it (a run outside two
+    bounds is counted under both).
+    """
+    y = np.asarray(y, dtype=float).reshape(len(y), -1)
+    labels = [str(label) for label in feature_labels]
+    keep = np.ones(len(y), dtype=bool)
+    report = {}
+    for name, (lo, hi) in bounds.items():
+        column = y[:, labels.index(name)]
+        below = column < lo if lo is not None else np.zeros(len(y), dtype=bool)
+        above = column > hi if hi is not None else np.zeros(len(y), dtype=bool)
+        keep &= ~(below | above)
+        report[name] = {'below': int(below.sum()), 'above': int(above.sum())}
+    return keep, report
+
+
+def _print_feature_bounds_report(report, n_dropped, n_total):
+    print(f'[emulator] feature_bounds: {n_dropped}/{n_total} run(s) outside the bounds are '
+          f'left out of the fit')
+    for name, counts in report.items():
+        if counts['below'] or counts['above']:
+            print(f'    {name}: {counts["below"]} below, {counts["above"]} above')
+
 
 def resolve_emulator_dir(inp_data_dict):
     """Where this config's emulator lives, defaulting beside the param-id output."""
@@ -871,16 +962,29 @@ def _jsonable_settings(settings):
 
     Anything that will not serialise is dropped rather than failing the save: this
     is provenance the *use* path reads back, and losing an exotic value is better
-    than losing the emulator that was just trained for it.
+    than losing the emulator that was just trained for it. Dicts and lists are kept,
+    reduced recursively -- ``feature_bounds`` is a dict, and history matching reads it
+    back from here; dropping it whole meant the bounds silently stopped applying.
     """
-    out = {}
-    for key, value in (settings or {}).items():
-        if isinstance(value, (bool, int, float, str)) or value is None:
-            out[str(key)] = value
-        elif isinstance(value, (list, tuple)):
-            out[str(key)] = [v for v in value
-                             if isinstance(v, (bool, int, float, str)) or v is None]
-    return out
+    return {str(key): reduced for key, value in (settings or {}).items()
+            for reduced in [_jsonable_value(value)] if reduced is not _DROP}
+
+
+#: Marks a value _jsonable_value could not keep.
+_DROP = object()
+
+
+def _jsonable_value(value):
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(k): v for k, raw in value.items()
+                for v in [_jsonable_value(raw)] if v is not _DROP}
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [v for raw in value for v in [_jsonable_value(raw)] if v is not _DROP]
+    return _DROP
 
 
 def _provenance(pid):
