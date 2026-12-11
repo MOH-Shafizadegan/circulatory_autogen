@@ -40,6 +40,7 @@ EXPECTED_ENTRY_POINTS = {
     "cuflynx-sensitivity",
     "cuflynx-identifiability",
     "cuflynx-train-emulator",
+    "cuflynx-history-matching",
     "cuflynx-plot",
     "cuflynx-generate-pipeline",
     "cuflynx-upgrade",

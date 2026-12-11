@@ -41,12 +41,15 @@ class SimulationHelper(ExperimentTimeMixin):
         bundle: an already-loaded bundle, used instead of reading ``emulator_dir`` (tests, and
             callers that have validated one already).
         out_of_bounds: 'error' | 'warn' | 'clip' -- what to do off the training box.
+        validity_domain: 'auto' | 'none' | 'nroy' -- whether to refuse parameters outside the
+            region the emulator is valid in (see :meth:`_resolve_validity`). ``None`` takes
+            what the emulator was trained with, else 'auto'.
     """
 
     emulates_features = True
 
     def __init__(self, emulator_dir, dt=0.01, sim_time=1.0, solver_info=None, pre_time=0.0,
-                 bundle=None, out_of_bounds=None):
+                 bundle=None, out_of_bounds=None, validity_domain=None):
         self.emulator_dir = emulator_dir
         self.solver_info = solver_info or {}
         # Loaded eagerly, on every rank. MCMC's worker ranks block inside the pool and never
@@ -60,6 +63,14 @@ class SimulationHelper(ExperimentTimeMixin):
             trained_with = (self.bundle.meta or {}).get('settings') or {}
             out_of_bounds = trained_with.get('out_of_bounds', 'error')
         self.out_of_bounds = out_of_bounds
+        self.validity_active = self._resolve_validity(validity_domain)
+        # Counted so a run can report how often its optimiser or sampler left the region.
+        self.n_evaluated = 0
+        self.n_outside_validity = 0
+        self.last_run_outside_validity = False
+        self._valid = None
+        self._counted = False
+        self._ensemble_valid = None
         _limit_torch_threads()
 
         self.dt = dt
@@ -74,6 +85,11 @@ class SimulationHelper(ExperimentTimeMixin):
         self.param_names = self.bundle.meta.get('param_names') or []
         self.param_defaults = self.bundle.meta.get('param_defaults') or {}
         self.num_params = len(self.bundle.param_entry_labels)
+        # BC inputs (emulated_params_to_change) sit after theta. The caller only knows theta,
+        # so their values are set once from the protocol and appended here.
+        self.num_bc_inputs = len(self.bundle.bc_inputs)
+        self.num_theta = self.num_params - self.num_bc_inputs
+        self._bc_values = None
         self._has_modifiers = bool(self.bundle.meta.get('has_modifiers'))
         self._theta = None
         self._theta_is_authoritative = False
@@ -84,7 +100,68 @@ class SimulationHelper(ExperimentTimeMixin):
         self._obs_map = None
         self._num_obs = None
 
+    def _resolve_validity(self, setting):
+        """Whether parameters outside the emulator's validity domain are refused.
+
+        'auto' (the default) refuses them when the emulator carries a domain -- one refitted
+        by history matching -- and does nothing otherwise; 'nroy' insists, and fails here,
+        before any evaluation, if there is none; 'none' turns the check off.
+
+        A refused point is reported as a failed run (:meth:`run` returns False). That is the
+        path a failed simulation already takes: the cost is infinite, so an optimiser treats
+        the point as the worst possible, and an MCMC proposal there is rejected -- the prior
+        truncated to the region the emulator is valid in. Nothing is penalised by a made-up
+        amount and nothing falls back to the solver.
+        """
+        if setting is None:
+            trained_with = (self.bundle.meta or {}).get('settings') or {}
+            setting = trained_with.get('validity_domain', 'auto')
+        if setting not in ('auto', 'none', 'nroy'):
+            raise ValueError(f'emulator_settings.validity_domain is {setting!r}; expected '
+                             f'auto, none or nroy.')
+        has_domain = bool(self.bundle.validity_domain)
+        if setting == 'nroy' and not has_domain:
+            raise ValueError(
+                f'emulator_settings.validity_domain is "nroy", but the emulator in '
+                f'{self.emulator_dir} carries no NROY region -- only one refitted by history '
+                f'matching does (history_matching/refitted_emulator). Point emulator_dir '
+                f'there, or set validity_domain to auto or none.')
+        return setting != 'none' and has_domain
+
     # ------------------------------------------------------------------ inputs
+
+    def set_bc_values(self, values):
+        """The values of the BC inputs, read from the run's own protocol.
+
+        Set once per protocol rather than per evaluation: a calibration moves theta, never the
+        boundary conditions of the experiments it is fitting.
+        """
+        values = np.asarray(values, dtype=float).reshape(-1)
+        if values.size != self.num_bc_inputs:
+            raise ValueError(
+                f'the emulator takes {self.num_bc_inputs} BC input(s) '
+                f'({[item["label"] for item in self.bundle.bc_inputs]}) but was given '
+                f'{values.size} value(s).')
+        if self._bc_values is None or not np.array_equal(values, self._bc_values):
+            self._features = None
+            self._ensemble_features = None
+        self._bc_values = values
+
+    def _full_input(self, theta):
+        """theta as the emulator sees it: with the BC inputs appended, when it has any."""
+        theta = np.asarray(theta, dtype=float)
+        if not self.num_bc_inputs or theta.shape[-1] == self.num_params:
+            return theta
+        if theta.shape[-1] != self.num_theta:
+            return theta                      # wrong length; the caller's size check names it
+        if self._bc_values is None:
+            raise RuntimeError(
+                f'this emulator takes the BC input(s) '
+                f'{[item["label"] for item in self.bundle.bc_inputs]}, and no values for them '
+                f'have been set. Use it through a param-id / SA run, which reads them from the '
+                f'obs_data, or call set_bc_values(...) first.')
+        bcs = np.broadcast_to(self._bc_values, theta.shape[:-1] + (self.num_bc_inputs,))
+        return np.concatenate([theta, bcs], axis=-1)
 
     def set_theta(self, theta):
         """Set the calibration vector directly, in ``params_for_id`` entry order.
@@ -95,13 +172,15 @@ class SimulationHelper(ExperimentTimeMixin):
         which is the wrong thing to feed a surrogate trained on theta. CA's call sites set theta
         here before the protocol runs, so no inversion is ever needed.
         """
-        theta = np.asarray(theta, dtype=float).reshape(-1)
+        theta = self._full_input(np.asarray(theta, dtype=float).reshape(-1))
         if theta.size != self.num_params:
             raise ValueError(
                 f'the emulator was trained on {self.num_params} parameters '
                 f'({self.bundle.param_entry_labels}) but was given {theta.size} values.')
         if self._theta is None or not np.array_equal(theta, self._theta):
             self._features = None
+            self._valid = None
+            self._counted = False
         self._theta = theta
         # From here on the executor's set_param_vals for the calibrated set is redundant, and
         # for a modifier entry it is actively wrong (it carries theta * baseline, not theta).
@@ -170,13 +249,19 @@ class SimulationHelper(ExperimentTimeMixin):
         path changes: :meth:`select_from_ensemble` hands one member back at a time, and
         the protocol loop and cost reduction run per member as they always have.
         """
-        thetas = np.atleast_2d(np.asarray(thetas, dtype=float))
+        thetas = self._full_input(np.atleast_2d(np.asarray(thetas, dtype=float)))
         if thetas.shape[1] != self.num_params:
             raise ValueError(
                 f'the emulator was trained on {self.num_params} parameters '
                 f'({self.bundle.param_entry_labels}) but was given vectors of '
                 f'{thetas.shape[1]}.')
         self._ensemble_thetas = thetas
+        if self.validity_active:
+            # One call still: validity comes from the same prediction as the features.
+            self._ensemble_valid, self._ensemble_features = self.bundle.evaluate_in_domain(
+                thetas)
+            return len(thetas)
+        self._ensemble_valid = None
         self._ensemble_features = np.atleast_2d(
             self.bundle.predict(thetas, out_of_bounds=self.out_of_bounds))
         return len(thetas)
@@ -193,6 +278,9 @@ class SimulationHelper(ExperimentTimeMixin):
             raise RuntimeError('no ensemble has been predicted; call predict_ensemble first.')
         self._theta = self._ensemble_thetas[index]
         self._features = self._ensemble_features[index]
+        self._valid = (None if self._ensemble_valid is None
+                       else bool(self._ensemble_valid[index]))
+        self._counted = False
         self._theta_is_authoritative = True
 
     def run(self):
@@ -200,9 +288,37 @@ class SimulationHelper(ExperimentTimeMixin):
         if self._theta is None:
             raise RuntimeError('no parameters have been set on the emulator helper; call '
                                'set_theta(theta) or set_param_vals(...) before run().')
+        if self.validity_active:
+            if self._valid is None:
+                valid, features = self.bundle.evaluate_in_domain(self._theta[None, :])
+                self._valid, self._features = bool(valid[0]), features[0]
+            # run() is called once per sub-experiment; count each parameter set once, or a
+            # multi-experiment study would dilute the share refused.
+            first_look = not self._counted
+            self._counted = True
+            if first_look:
+                self.n_evaluated += 1
+            self.last_run_outside_validity = not self._valid
+            if not self._valid:
+                if first_look:
+                    self.n_outside_validity += 1
+                if first_look and self.n_outside_validity == 1:
+                    print('[emulator] a parameter set outside the emulator\'s NROY region was '
+                          'refused (counted as a failed run, so its cost is infinite). '
+                          'Further refusals are counted, not printed.')
+                return False
+            return True
         if self._features is None:
             self._features = self.bundle.predict(self._theta, out_of_bounds=self.out_of_bounds)
         return True
+
+    def validity_report(self):
+        """How many evaluations the validity domain refused, or None when it is off."""
+        if not self.validity_active:
+            return None
+        share = self.n_outside_validity / self.n_evaluated if self.n_evaluated else 0.0
+        return {'n_evaluated': self.n_evaluated, 'n_outside_validity': self.n_outside_validity,
+                'share_outside_validity': share}
 
     def update_times(self, dt, start_time, sim_time, pre_time):
         """Time bookkeeping only -- nothing is integrated, but ``tSim`` must still be right.

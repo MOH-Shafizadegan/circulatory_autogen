@@ -23,6 +23,8 @@ from scipy.stats import qmc
 
 from libcuflynx.emulators.emulator_bundle import (METADATA_FILE, TRAINING_DATA_FILE, EmulatorBundle,
                                        EmulatorQualityError, EmulatorReuseError, fingerprint)
+from libcuflynx.emulators.bc_inputs import (apply_bc_values, preserved_protocol,
+                                            resolve_bc_inputs)
 from libcuflynx.param_id import prediction_features
 from libcuflynx.utilities.progress import ProgressFile, RankReports
 
@@ -240,6 +242,12 @@ class EmulatorTrainer:
             self.prediction_indices = prediction_features.prediction_feature_indices(
                 getattr(param_id, 'prediction_info', None),
                 getattr(param_id, 'operation_funcs_dict', None), context='the emulator features')
+        # Checked here, before a single simulation is paid for: a misspelled feature name
+        # found after the training runs would waste all of them.
+        # Only when bounds are given: the feature labels need the full obs_info, which a
+        # trainer without feature_bounds should not be made to provide.
+        if self.settings.get('feature_bounds'):
+            parse_feature_bounds(self.settings['feature_bounds'], self.feature_labels)
 
     # ------------------------------------------------------------------ construction
 
@@ -319,7 +327,8 @@ class EmulatorTrainer:
         return fingerprint(self.pid.param_id_info, self.pid.obs_info, self.pid.protocol_info,
                            self.pid.model_path,
                            prediction_info=getattr(self.pid, 'prediction_info', None),
-                           prediction_indices=self.prediction_indices)
+                           prediction_indices=self.prediction_indices,
+                           bc_inputs=self.bc_inputs)
 
     def _features_at(self, theta):
         """The training targets at ``theta``: data_item features, then prediction features,
@@ -334,6 +343,30 @@ class EmulatorTrainer:
             return None
         return np.concatenate([np.asarray(data, dtype=float),
                                np.asarray(predicted, dtype=float)])
+
+    @property
+    def bc_inputs(self):
+        """The params_to_change entries trained over as extra inputs, after theta.
+
+        Resolved against the protocol each time it is asked for rather than cached, so a
+        protocol set after construction (the programmatic API) is the one that counts.
+        """
+        return resolve_bc_inputs(self.pid.protocol_info,
+                                 self._setting('emulated_params_to_change', None))
+
+    def input_labels(self):
+        """Every emulator input, in column order: the params_for_id entries, then the BCs."""
+        return ([str(label) for label in _param_labels(self.pid)]
+                + [item['label'] for item in self.bc_inputs])
+
+    def input_box(self):
+        """``(mins, maxs)`` of every emulator input -- the box the design is drawn in."""
+        bcs = self.bc_inputs
+        mins = np.concatenate([np.asarray(self.pid.param_id_info['param_mins'], dtype=float),
+                               np.asarray([item['min'] for item in bcs], dtype=float)])
+        maxs = np.concatenate([np.asarray(self.pid.param_id_info['param_maxs'], dtype=float),
+                               np.asarray([item['max'] for item in bcs], dtype=float)])
+        return mins, maxs
 
     # ------------------------------------------------------------------ stages
 
@@ -408,15 +441,17 @@ class EmulatorTrainer:
                 for method, count, weight in zip(methods, counts, weights)]
 
     def design(self, n_samples=None, sample_type=None, seed_offset=0):
-        """Training points over the ``params_for_id`` box, shape ``(n_samples, num_params)``.
+        """Training points over the input box, shape ``(n_samples, num_inputs)``.
+
+        The box is the ``params_for_id`` bounds followed by the range of every BC in
+        ``emulated_params_to_change``.
 
         Deterministic given the seed, so every rank builds the identical design and no
         broadcast is needed to agree on who evaluates which sample. ``seed_offset``
         separates one stage from the next: two stages of the same method on the same seed
         would otherwise draw the same points twice.
         """
-        mins = np.asarray(self.pid.param_id_info['param_mins'], dtype=float)
-        maxs = np.asarray(self.pid.param_id_info['param_maxs'], dtype=float)
+        mins, maxs = self.input_box()
         num_params = mins.size
         n_samples = self.num_train_samples if n_samples is None else int(n_samples)
         sample_type = sample_type or self._setting('sample_type', 'sobol')
@@ -440,7 +475,7 @@ class EmulatorTrainer:
             if np.any(mins <= 0):
                 raise ValueError(
                     'log_scale_params needs every parameter min to be positive; '
-                    f'{[self.pid.param_id_info["param_mins"][i] for i in np.where(mins <= 0)[0]]} '
+                    f'{[self.input_labels()[i] for i in np.where(mins <= 0)[0]]} '
                     'are not. Set it false, or raise those mins above zero.')
             return np.exp(np.log(mins) + unit * (np.log(maxs) - np.log(mins)))
         return mins + unit * (maxs - mins)
@@ -454,6 +489,9 @@ class EmulatorTrainer:
         would learn it as fact. ``phase`` is the key of the progress phase the points count
         towards (in a train()); None reports nothing.
         """
+        bcs = self.bc_inputs
+        n_bc = len(bcs)
+        num_theta = len(design[0]) - n_bc if len(design) else 0
         n_samples = len(design)
         start, end = _block_for_rank(n_samples, self.rank, self.num_procs)
         reports = None
@@ -462,17 +500,25 @@ class EmulatorTrainer:
             reports = RankReports(self.comm, lambda indices, ok: progress.advance(
                 phase, done=len(indices), failed=int(np.count_nonzero(~ok))))
         local_rows = []
-        for local_idx, theta in enumerate(design[start:end]):
-            features = self._features_at(theta)
-            failed = features is None or not np.all(np.isfinite(features))
-            if reports is not None:
-                reports.add(start + local_idx, not failed)
-            if failed:
-                print(f'[emulator rank {self.rank}] sample {start + local_idx} failed; dropping it')
-                continue
-            local_rows.append((start + local_idx, np.asarray(features, dtype=float)))
-            if self.rank == 0 and (local_idx + 1) % 10 == 0:
-                print(f'[emulator] rank 0 has run {local_idx + 1}/{end - start} of its samples')
+        # Every sample writes its BCs into the engine's own protocol (the solver helper holds
+        # that dict, so a copy would change nothing it sees); put the obs_data back afterwards.
+        with preserved_protocol(self.pid.protocol_info):
+            for local_idx, row in enumerate(design[start:end]):
+                theta = row[:num_theta]
+                if n_bc:
+                    apply_bc_values(self.pid.protocol_info, bcs, row[num_theta:])
+                features = self._features_at(theta)
+                failed = features is None or not np.all(np.isfinite(features))
+                if reports is not None:
+                    reports.add(start + local_idx, not failed)
+                if failed:
+                    print(f'[emulator rank {self.rank}] sample {start + local_idx} failed; '
+                          f'dropping it')
+                    continue
+                local_rows.append((start + local_idx, np.asarray(features, dtype=float)))
+                if self.rank == 0 and (local_idx + 1) % 10 == 0:
+                    print(f'[emulator] rank 0 has run {local_idx + 1}/{end - start} of its '
+                          f'samples')
         if reports is not None:
             # rank 0 waits here for the other ranks' last reports, as it would in the gather
             reports.close()
@@ -511,10 +557,9 @@ class EmulatorTrainer:
                 builder = (adaptive_design.gradient_weighted_design
                            if method == GRADIENT_WEIGHTED
                            else adaptive_design.error_weighted_design)
+                box_mins, box_maxs = self.input_box()
                 points = builder(
-                    x, y, n_samples,
-                    self.pid.param_id_info['param_mins'],
-                    self.pid.param_id_info['param_maxs'],
+                    x, y, n_samples, box_mins, box_maxs,
                     seed=int(self._setting('random_seed', 0)) + index,
                     log_scale=bool(self._setting('log_scale_params', False)),
                     weight=float(stage.get('weight', DEFAULT_STAGE_WEIGHT)))
@@ -807,7 +852,7 @@ class EmulatorTrainer:
                 self._fingerprint(),
                 # str() to match how train() writes them, or an equal set of labels of a
                 # different type would read as a changed parameter list.
-                param_entry_labels=[str(label) for label in _param_labels(self.pid)],
+                param_entry_labels=self.input_labels(),
                 feature_labels=self.data_feature_labels,
                 prediction_feature_labels=self.prediction_feature_labels)
         except EmulatorQualityError as error:
@@ -820,7 +865,7 @@ class EmulatorTrainer:
 
         x = np.asarray(bundle.x_train, dtype=float)
         y = np.asarray(bundle.y_train, dtype=float)
-        num_params = len(np.asarray(self.pid.param_id_info['param_mins'], dtype=float).reshape(-1))
+        num_params = len(self.input_labels())
         if x.ndim != 2 or y.ndim != 2 or len(x) != len(y) or x.shape[1] != num_params \
                 or y.shape[1] != len(self.feature_labels):
             raise EmulatorReuseError(
@@ -903,14 +948,41 @@ class EmulatorTrainer:
                            # So provenance never has to be read as "presumably simulated here".
                            'reused_samples': False}
 
+        # Runs whose features fall outside the user's feature_bounds are left out of the fit
+        # (and its held-out split). They stay in training_data.npz, so reuse_samples can
+        # re-filter with different bounds without simulating again.
+        x_fit, y_fit = x, y
+        bounds = parse_feature_bounds(self.settings.get('feature_bounds'), self.feature_labels)
+        if bounds:
+            keep, report = feature_bounds_mask(y, self.feature_labels, bounds)
+            design_meta['feature_bounds'] = {label: list(pair) for label, pair in bounds.items()}
+            design_meta['num_out_of_feature_bounds'] = int(np.sum(~keep))
+            design_meta['out_of_feature_bounds_by_feature'] = report
+            _print_feature_bounds_report(report, int(np.sum(~keep)), len(y))
+            if np.sum(keep) < 3:
+                raise ValueError(
+                    f'emulator_settings.feature_bounds leaves {int(np.sum(keep))} of {len(y)} '
+                    f'training run(s), and at least 3 are needed to fit and hold out a test '
+                    f'set. Check the bounds against the simulated features (all runs are in '
+                    f'{os.path.join(self.output_directory(), TRAINING_DATA_FILE)} once saved), '
+                    f'or widen them.')
+            x_fit, y_fit = x[keep], y[keep]
+            if space_filling is not None:
+                space_filling = np.asarray(space_filling)[keep]
+            design_meta['num_used'] = int(np.sum(keep))
+
         self.model_progress = ModelProgress(self.progress)
         model, validation, model_name, x_scale, y_scale = self.fit(
-            x, y, space_filling=space_filling)
+            x_fit, y_fit, space_filling=space_filling)
         self.model_progress.close(model_name, np.mean(validation['r2']), 'r2')
+        bc_inputs = self.bc_inputs
+        box_mins, box_maxs = self.input_box()
         meta = {
-            'param_entry_labels': [str(label) for label in _param_labels(self.pid)],
-            'param_mins': [float(v) for v in self.pid.param_id_info['param_mins']],
-            'param_maxs': [float(v) for v in self.pid.param_id_info['param_maxs']],
+            # theta first, then the BC inputs: the order the design's columns are in.
+            'param_entry_labels': self.input_labels(),
+            'param_mins': [float(v) for v in box_mins],
+            'param_maxs': [float(v) for v in box_maxs],
+            'bc_inputs': bc_inputs,
             'param_names': _jsonable_names(self.pid.param_id_info['param_names']),
             # A modifier entry's one theta slot expands to theta * baseline per target before
             # it reaches a solver, so the helper cannot recover theta from what it is handed
@@ -988,6 +1060,68 @@ class EmulatorTrainer:
 
 
 # ---------------------------------------------------------------------- helpers
+
+def parse_feature_bounds(feature_bounds, feature_labels):
+    """``emulator_settings.feature_bounds`` checked and normalised to ``{label: (lo, hi)}``.
+
+    Keys are data_item names (the emulator's feature labels); each value is ``[lo, hi]``, where
+    either may be ``None`` (or omitted as ``null``) for an open side. An empty or missing
+    setting gives ``{}`` -- no filtering. Raises, naming the valid labels, on an unknown
+    feature, and on a malformed or inverted pair.
+    """
+    if not feature_bounds:
+        return {}
+    if not isinstance(feature_bounds, dict):
+        raise ValueError(f'emulator_settings.feature_bounds must be a mapping of data_item '
+                         f'name to [min, max], got {type(feature_bounds).__name__}.')
+    labels = [str(label) for label in feature_labels]
+    parsed = {}
+    for name, pair in feature_bounds.items():
+        if str(name) not in labels:
+            raise ValueError(f'emulator_settings.feature_bounds names {name!r}, which is not an '
+                             f'emulated feature. The features are the data_item names: '
+                             f'{labels}.')
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError(f'emulator_settings.feature_bounds[{name!r}] must be [min, max] '
+                             f'(null for an open side), got {pair!r}.')
+        lo, hi = (None if v is None else float(v) for v in pair)
+        if lo is None and hi is None:
+            continue
+        if lo is not None and hi is not None and not lo < hi:
+            raise ValueError(f'emulator_settings.feature_bounds[{name!r}] is [{lo}, {hi}]; '
+                             f'min must be below max.')
+        parsed[str(name)] = (lo, hi)
+    return parsed
+
+
+def feature_bounds_mask(y, feature_labels, bounds):
+    """Which rows of ``y`` lie within ``bounds``; returns ``(keep, report)``.
+
+    ``bounds`` is :func:`parse_feature_bounds` output. A row is kept only if every bounded
+    feature is inside its closed interval -- a multi-output emulator needs whole rows.
+    ``report`` counts, per bounded feature, the runs below and above it (a run outside two
+    bounds is counted under both).
+    """
+    y = np.asarray(y, dtype=float).reshape(len(y), -1)
+    labels = [str(label) for label in feature_labels]
+    keep = np.ones(len(y), dtype=bool)
+    report = {}
+    for name, (lo, hi) in bounds.items():
+        column = y[:, labels.index(name)]
+        below = column < lo if lo is not None else np.zeros(len(y), dtype=bool)
+        above = column > hi if hi is not None else np.zeros(len(y), dtype=bool)
+        keep &= ~(below | above)
+        report[name] = {'below': int(below.sum()), 'above': int(above.sum())}
+    return keep, report
+
+
+def _print_feature_bounds_report(report, n_dropped, n_total):
+    print(f'[emulator] feature_bounds: {n_dropped}/{n_total} run(s) outside the bounds are '
+          f'left out of the fit')
+    for name, counts in report.items():
+        if counts['below'] or counts['above']:
+            print(f'    {name}: {counts["below"]} below, {counts["above"]} above')
+
 
 def resolve_emulator_dir(inp_data_dict):
     """Where this config's emulator lives, defaulting beside the param-id output."""
@@ -1081,20 +1215,32 @@ def _jsonable_settings(settings):
 
     Anything that will not serialise is dropped rather than failing the save: this
     is provenance the *use* path reads back, and losing an exotic value is better
-    than losing the emulator that was just trained for it.
+    than losing the emulator that was just trained for it. Dicts and lists are kept,
+    reduced recursively -- ``feature_bounds`` is a dict, and history matching reads it
+    back from here; dropping it whole meant the bounds silently stopped applying.
     """
-    out = {}
-    for key, value in (settings or {}).items():
-        if key == prediction_features.INCLUDE_PREDICTION_ITEMS and not value:
-            # off is the default, and leaving it out keeps a bundle trained without it
-            # identical to one trained before the setting existed
-            continue
-        if isinstance(value, (bool, int, float, str)) or value is None:
-            out[str(key)] = value
-        elif isinstance(value, (list, tuple)):
-            out[str(key)] = [v for v in value
-                             if isinstance(v, (bool, int, float, str)) or v is None]
-    return out
+    return {str(key): reduced for key, value in (settings or {}).items()
+            # include_prediction_items off is the default; leaving it out keeps a bundle
+            # trained without it identical to one trained before the setting existed
+            if not (key == prediction_features.INCLUDE_PREDICTION_ITEMS and not value)
+            for reduced in [_jsonable_value(value)] if reduced is not _DROP}
+
+
+#: Marks a value _jsonable_value could not keep.
+_DROP = object()
+
+
+def _jsonable_value(value):
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(k): v for k, raw in value.items()
+                for v in [_jsonable_value(raw)] if v is not _DROP}
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [v for raw in value for v in [_jsonable_value(raw)] if v is not _DROP]
+    return _DROP
 
 
 def _provenance(pid):

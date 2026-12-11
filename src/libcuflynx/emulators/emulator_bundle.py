@@ -28,7 +28,8 @@ METADATA_FILE = 'emulator_metadata.json'
 MODEL_FILE = 'emulator'          # autoemulate's saver appends .joblib
 #: The ``emulator_settings`` read again when an emulator is used, with their defaults (the
 #: schema's): a run's own, else the emulator's, else these (:meth:`EmulatorBundle.use_time_setting`).
-USE_TIME_SETTINGS = {'min_r2': 0.9, 'out_of_bounds': 'error', 'fd_rel_step': 1e-3}
+USE_TIME_SETTINGS = {'min_r2': 0.9, 'out_of_bounds': 'error', 'fd_rel_step': 1e-3,
+                     'validity_domain': 'auto'}
 #: How the fitted model is pickled. The file is called ``emulator.joblib``
 #: whichever is used -- that is the artefact's name, not a claim about the
 #: container -- and the bundle records which one wrote it so it can be read back.
@@ -92,7 +93,7 @@ def weighted_non_scalar_obs(obs_info):
 
 
 def fingerprint(param_id_info, obs_info, protocol_info, model_path=None, prediction_info=None,
-                prediction_indices=None):
+                prediction_indices=None, bc_inputs=None):
     """A stable digest of everything an emulator was trained against.
 
     Changing a parameter's bounds, adding a data_item, editing an operation, moving a
@@ -110,6 +111,11 @@ def fingerprint(param_id_info, obs_info, protocol_info, model_path=None, predict
     so ``inputs_sha256`` is unchanged by it: a calibration, which uses the data_item features
     only, computes no ``prediction_sha256`` and so is not refused for an edited prediction item
     (``check_matches`` compares the keys the live fingerprint has).
+
+    ``bc_inputs`` are the params_to_change entries the emulator takes as inputs (see
+    :mod:`libcuflynx.emulators.bc_inputs`). Their *values* are masked out -- they are read from
+    each run's obs_data -- but their trained ranges are hashed, and every other BC value is
+    hashed as before, so changing a BC the emulator was trained *at* still makes it stale.
     """
     payload = {
         'param_labels': [str(x) for x in _param_entry_labels(param_id_info)],
@@ -125,6 +131,14 @@ def fingerprint(param_id_info, obs_info, protocol_info, model_path=None, predict
         'sim_times': _jsonable(protocol_info.get('sim_times')),
         'params_to_change': _jsonable(protocol_info.get('params_to_change')),
     }
+    if bc_inputs:
+        # Only when there are BC inputs, so the digest of every emulator trained without them
+        # is unchanged and none is reported stale by an upgrade.
+        from libcuflynx.emulators.bc_inputs import fingerprint_entries, masked_protocol
+        params_to_change, shapes = masked_protocol(protocol_info, bc_inputs)
+        payload['params_to_change'] = _jsonable(params_to_change)
+        payload['protocol_shapes'] = _jsonable(shapes)
+        payload['bc_inputs'] = fingerprint_entries(bc_inputs)
     blob = json.dumps(payload, sort_keys=True, default=str).encode('utf-8')
     digest = {'inputs_sha256': hashlib.sha256(blob).hexdigest()}
     if model_path and os.path.isfile(model_path):
@@ -249,6 +263,8 @@ class EmulatorBundle:
         self.prediction_feature_labels = list(meta.get('prediction_feature_labels') or [])
         num_data = len(self.feature_labels) - len(self.prediction_feature_labels)
         self.data_feature_labels = self.feature_labels[:num_data]
+        #: params_to_change entries this emulator takes as inputs, after the calibrated ones.
+        self.bc_inputs = list(meta.get('bc_inputs') or [])
         self._x_shift = np.asarray(meta['x_scale']['shift'], dtype=float)
         self._x_span = np.asarray(meta['x_scale']['span'], dtype=float)
         self._y_shift = np.asarray(meta['y_scale']['shift'], dtype=float)
@@ -512,6 +528,84 @@ class EmulatorBundle:
                 x_train, y_train = data['x_train'], data['y_train']
         return cls(model, meta, x_train=x_train, y_train=y_train,
                    validation=_load_validation(directory))
+
+    # ------------------------------------------------------------------ validity domain
+
+    @property
+    def validity_domain(self):
+        """The region this emulator may be used in, when it carries one (else ``None``).
+
+        Written by history matching into the emulator it refits (``kind: 'nroy'``): that
+        emulator was refitted around the NROY samples, and outside the NROY region it is
+        extrapolating -- which an optimiser will happily exploit.
+        """
+        return (self.meta or {}).get('validity_domain')
+
+    def predict_with_variance(self, theta):
+        """Predicted mean and variance at ``theta`` (rows), in model units.
+
+        The variance is NaN for an emulator that predicts none.
+        """
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        x = _as_backend_input(self.model, self.scale_x(theta))
+        if type(self.model).__module__.startswith('autoemulate'):
+            import torch
+            with torch.no_grad():
+                mean, var = self.model.predict_mean_and_variance(x)
+        else:
+            mean, var = self.model.predict_mean_and_variance(x)
+        mean = _as_numpy_mean(mean).reshape(len(theta), -1)
+        var = (np.full_like(mean, np.nan) if var is None
+               else _as_numpy_mean(var).reshape(len(theta), -1))
+        return mean * self._y_span + self._y_shift, var * self._y_span ** 2
+
+    def domain_implausibility(self, theta):
+        """``(in_box, deciding, features)`` for each row of ``theta``.
+
+        ``deciding`` is the implausibility history matching compares with its threshold:
+        the ``rank``-th largest over the features, from this emulator's own predicted mean
+        and variance. NaN outside the box, where nothing is predicted. ``features`` are that
+        prediction's means (NaN outside the box).
+        """
+        from libcuflynx.emulators.history_matching import implausibility_matrix
+
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        domain = self.validity_domain
+        if not domain:
+            raise ValueError('this emulator carries no validity domain; it was not refitted '
+                             'by history matching.')
+        in_box = np.all((theta >= self.param_mins) & (theta <= self.param_maxs), axis=1)
+        deciding = np.full(len(theta), np.nan)
+        features = np.full((len(theta), len(self.feature_labels)), np.nan)
+        if np.any(in_box):
+            judged_at = theta[in_box]
+            if domain.get('bc_values') and self.bc_inputs:
+                # The region was found at these BCs and is defined there; the features are
+                # still predicted at the BCs actually asked for.
+                judged_at = judged_at.copy()
+                judged_at[:, -len(self.bc_inputs):] = np.asarray(domain['bc_values'], float)
+            mean, var = self.predict_with_variance(judged_at)
+            impl = implausibility_matrix(_domain_specs(domain), mean,
+                                         np.where(np.isfinite(var), var, 0.0))
+            rank = min(int(domain.get('rank', 1)), impl.shape[1])
+            deciding[in_box] = -np.sort(-impl, axis=1)[:, rank - 1]
+            features[in_box] = (mean if judged_at is theta[in_box] or not self.bc_inputs
+                                else self.predict_with_variance(theta[in_box])[0])
+        return in_box, deciding, features
+
+    def evaluate_in_domain(self, theta):
+        """``(valid, features)`` for each row of ``theta``.
+
+        A row is valid when it lies inside the emulator's parameter box **and** inside its
+        NROY region: the emulator's own implausibility there -- from its predicted mean and
+        variance, by the same rule history matching used -- is within the saved threshold
+        at the saved rank. ``features`` are that same prediction's means (NaN for invalid
+        rows), so checking validity costs no extra emulator call.
+        """
+        in_box, deciding, features = self.domain_implausibility(theta)
+        valid = in_box & (deciding <= float(self.validity_domain['threshold']))
+        features[~valid] = np.nan
+        return valid, features
 
     def _predict_scaled(self, x_scaled):
         """The one place the emulator backend is actually called.
@@ -803,6 +897,17 @@ def _load_model(path_without_suffix, serialiser=None):
         f'could not load the emulator at {path}: {first_error}. It was saved with '
         f'{serialiser or "an unrecorded serialiser"}, and none of '
         f'{", ".join(_AUTO_ORDER)} could read it back.')
+
+
+def _domain_specs(domain):
+    """The saved observation specs of a validity domain, with KDE points as arrays again."""
+    specs = []
+    for spec in domain['specs']:
+        spec = dict(spec)
+        if spec.get('kind') == 'kde':
+            spec['data_points'] = np.asarray(spec['data_points'], dtype=float)
+        specs.append(spec)
+    return specs
 
 
 def _as_backend_input(model, x_scaled):

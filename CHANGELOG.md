@@ -2939,6 +2939,129 @@ setting.
   - the protocol, observables, parameters, method, cost function, fixed values, priors, MCMC settings and results of each step.
 - **`libcuflynx.reporting`** is the Python API for both.
 
+### Added — per-experiment BC inputs, and user hooks for history matching
+
+`emulated_params_to_change` entries take `key` and `at`: one BC can be several emulator inputs,
+each setting only its `[experiment, sub_experiment]` positions (`[j]` = every sub-experiment of
+j), e.g. a spontaneous and a paced respiratory period. An input on a `protocol_shapes` field with
+`at` gets its own copy of the shape (`<shape>@<positions>`), so varying a step's start in one
+experiment leaves the others on the original; inputs on one shape at the same positions share
+the copy. Entries without `key`/`at` behave, and fingerprint, exactly as before.
+
+History matching now works with an emulator that has BC inputs: candidates are θ only, judged
+and simulated at the run's own BC values by default, and the refitted emulator records those
+values with its NROY region. `history_matching_settings.hooks_external_path` loads user hooks
+(`@hm_setup`, `@hm_implausibility`, `@hm_allocation` from
+`libcuflynx.emulators.history_matching_hooks`) that change what is judged and which runs (and at
+which BCs) are simulated, e.g. a population rule over several subjects. `HookContext` gives them
+the emulator, the standard rule and a reader for other obs_data files
+(`observations(path, allow_missing=True)` judges a subject that lacks some items on the ones it
+has). Under an implausibility
+hook the refitted emulator carries no NROY region and verdict diagnostics are omitted.
+
+Also fixed: the final-vs-original comparison divided by zero when the original emulator's error
+on a feature was exactly zero.
+
+### Added — keep calibration and UQ inside the refitted emulator's NROY region
+
+The emulator history matching refits now carries its NROY region (`validity_domain` in its
+metadata: observations, threshold, rank). `emulator_settings.validity_domain` (`auto` by
+default: on when the emulator carries a region; `nroy`: required; `none`: off) makes a
+calibration or UQ run refuse any parameter set outside the NROY box or where the emulator's own
+implausibility exceeds the threshold. A refused point takes the existing failed-simulation path,
+so it costs infinity in calibration and is rejected (log-likelihood -inf) in MCMC: no penalty
+term, no fallback to the solver. The check reuses the feature prediction, batched MCMC included.
+Refusals are printed once and counted, and each rank reports its count at the end of a
+calibration or UQ run.
+
+At the end of a calibration on such an emulator, an NROY-edge check reports whether the best
+point sits at the region's edge, which a user cannot see from the parameter values. It looks at
+the implausibility margin, the NROY-box edges, a ±5% probe per parameter (showing which
+parameters and directions leave the region) and the emulator's cost just beyond the edge. It
+prints a verdict (`interior`, `near_edge`, `edge_and_cost_falling_outward`) and writes
+`validity_edge_check.json`.
+
+### Fixed — history matching ignored `feature_bounds`
+
+The emulator's saved settings kept only plain values and lists, so the `feature_bounds` dict was
+dropped on save and survived only under `design.feature_bounds`. History matching reads the
+bounds from the settings, found none, and filtered nothing, without any warning. The saved
+settings now keep dicts (reduced recursively, dropping only values json cannot hold), and history
+matching falls back to `design.feature_bounds`, so emulators trained before this fix work
+without retraining.
+
+### Added — history-matching diagnostics across waves
+
+With `history_matching_settings.diagnostics` (default on), a run records and plots how it behaves
+wave by wave: `diagnostics.json`, a one-page `hm_summary.png`, and `diag_*.png` figures for the NROY
+volume (a fixed uniform reference sample of the original box, `n_reference_samples`, scored with
+each wave's emulator, cumulatively), per-parameter shrinkage (NROY 5-95% range over the prior
+range), held-out RMSE/sigma_obs of the original vs refitted emulator with bootstrap intervals,
+uncertainty coverage at 1/2/3 sigma, the emulators' NROY verdicts against the held-out runs' true
+verdicts (wrongly ruled out vs wrongly kept), which features rule candidates out, and how each
+wave's simulations were used. `hm_emulator_comparison.png` compares the final emulator with the
+original on the same unseen runs (every wave's held-out runs, which neither was fitted on), paired:
+RMSE/sigma_obs per feature, the improvement ratio with paired-bootstrap intervals, point-by-point
+win rate, calibration curves, NLPD, and verdict accuracy against the simulated truth, repeated on
+the truly-plausible subset (`final_comparison` in `diagnostics.json`). Also fixed: per-wave validation scores were numbered by count of
+scored waves, so a wave with no held-out runs shifted the numbers of every later wave.
+
+### Added — `emulator_settings.feature_bounds`: leave corrupted runs out of the fit
+
+`feature_bounds: {data_item_name: [min, max]}` (null for an open side) leaves every training run
+with a feature outside its range out of the emulator fit and its held-out split, for runs a
+numerical or feature-computation artefact has corrupted (e.g. a heart rate doubled by a
+mis-detected peak), which otherwise pull a Gaussian process off the normal runs. The dropped runs
+stay in `training_data.npz`, so `reuse_samples` can re-filter without simulating again; what was
+dropped, and by which feature, is printed and recorded in the metadata's `design` block. Unknown
+feature names are refused before any simulation, and bounds that leave fewer than 3 runs are
+refused. History matching applies the same bounds to the seed design and to every wave's runs.
+
+### Added — history matching over an emulator (`cuflynx-history-matching`)
+
+autoemulate's built-in `HistoryMatchingWorkflow` now runs against a CA emulator. Train one
+first (`do_emulation`, with a probabilistic model such as `GaussianProcessRBF` — implausibility
+needs the emulator's variance), then run `./run_history_matching.sh N` or
+`mpiexec -n N cuflynx-history-matching`. Each wave scores candidates with the emulator, rules
+out those whose implausibility `|obs - mean| / sqrt(var_em + var_obs + var_disc)` exceeds
+`threshold`, simulates some of the survivors with the truth solver (spread over the MPI ranks)
+and refits the emulator on them. Settings live in `history_matching_settings` and are declared
+in `ANALYSIS_OPTIONS['history_matching']`; each is the autoemulate argument of the same name,
+bar `model_discrepancy_frac` (a per-feature discrepancy std as a fraction of the observed
+value, since autoemulate's single scalar would mean something different per scaled feature).
+Zero-weight data_items are carried but never rule anything out. Results go to
+`<emulator_dir>/history_matching/`: per-wave candidates and implausibilities, every
+simulation, the final NROY samples and bounds, and a copy of the params_for_id file narrowed
+to the NROY box, plus autoemulate's own plots (`plot_run` pair plots of each wave's NROY
+candidates, and per parameter the NROY distribution by wave as a violin with a box plot
+overlaid, in autoemulate's `plot_wave_evolution` layout, next to the parameter's params_for_id
+prior (drawn from its formula: the density as the violin, exact quartiles as the box); all
+drawn in model units; `plot: false` skips
+them). `do_history_matching` also gates a stage in `cuflynx-generate-pipeline`
+bundles.
+
+**Held-out validation and the refitted emulator.** `validation_fraction` (default 0.2) of
+each wave's simulations is held out of the refit. After each wave, and pooled at the end, the
+original and the refitted emulator are scored (R², RMSE) on those same NROY runs; the scores are
+printed and saved in `summary.json`. With `save_refitted_emulator` (default on), the refitted
+emulator is saved to `history_matching/refitted_emulator/` as a normal bundle. Its box is the NROY
+box, its `feature_r2` is the held-out score (NaN, and so refused by `min_r2`, without held-out
+runs), and its fingerprint matches the narrowed params_for_id, so `use_emulator` runs can use it.
+
+**Non-Gaussian observations.** A `kernel_density_estimation` data item (ground truth given as
+`data_points`) is judged against a KDE of those points, built with the cost's own bandwidth,
+with the emulator variance added exactly by widening the kernels. The implausibility is
+`kde_implausibility: hdr` (default): the sigma-equivalent of the probability of the region
+denser than the prediction, so `threshold` keeps its 99.7% meaning for any shape and a minor
+mode carrying real mass stays plausible. `likelihood_ratio` compares against the tallest mode
+instead. Both reduce to `|z - mu| / sigma` for Gaussian data, so KDE and value/std items mix
+under one `threshold`/`rank`. This is done by overriding autoemulate's
+`calculate_implausibility` per feature; everything else is autoemulate's. Weighted
+`poisson_MLE`, `com_poisson_MLE` and `multimodal_gaussian` items are refused with a message
+(give them weight 0). Before that check they reached the implausibility as NaN, which ruled
+out every candidate without any error. The stopping rule is autoemulate's (NROY fraction above `frac_nroy_stop`, or too few
+NROY candidates to fill a wave).
+
 ## 0.7.3 — 2026-09-05
 
 ### Changed! — `calculate_two_observable_difference` takes `subtract_from` / `subtract_this`

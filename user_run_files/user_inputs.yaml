@@ -220,6 +220,12 @@ emulator_settings:
   reuse_samples: false
   # Design over the params_for_id box: sobol, latin_hypercube or random
   sample_type: sobol
+  # Valid range per feature: training runs with a feature outside it are left out of the fit
+  # (they stay in training_data.npz). {data_item_name: [min, max]}, null for an open side.
+  # Base it on what is physically possible, not on the observed data. e.g.
+  # feature_bounds:
+  #   mean_heart_rate_bpm: [30, 120]
+  feature_bounds:
   # Space the design logarithmically (worth it when a bound spans decades; needs min > 0)
   log_scale_params: false
   random_seed: 0
@@ -239,5 +245,59 @@ emulator_settings:
   # sa_options.include_prediction_items on the emulator. Items without an operation are skipped
   # with a warning. Calibration still uses only the data_item features.
   include_prediction_items: false
+  # Boundary conditions (params_to_change) to make emulator inputs. Each is sampled over its
+  # range in training, and read from the obs_data of a run that uses the emulator, so one
+  # emulator serves any protocol whose BCs fall in the range. Unlisted BCs stay fixed.
+  # Keys: a params_to_change name with numeric values, or a protocol_shapes field
+  # ("<shape>.events[0].level", "<shape>.from").
+  emulated_params_to_change: null
+  #   heart/u_ext: {range: [0.5, 1.5]}
+  # Refuse parameter sets outside the region the emulator is valid in (the NROY region an
+  # emulator refitted by history matching carries): treated as a failed simulation --
+  # infinite cost in calibration, rejected in MCMC. auto (on when the emulator has one),
+  # nroy (required), none
+  validity_domain: auto
+
+# ---- History matching (autoemulate HistoryMatchingWorkflow) ----
+# ./run_history_matching.sh <num_processors>, after training an emulator (above) with a
+# probabilistic model (e.g. models: GaussianProcessRBF) -- implausibility needs its variance.
+# Each wave scores n_test_samples candidates with the emulator, rules out those whose
+# rank-th largest implausibility |obs - mean| / sqrt(var_em + var_obs + var_disc) exceeds
+# threshold, simulates n_simulations of the survivors (NROY) and refits the emulator.
+# Results, including a params_for_id narrowed to the NROY box, go to
+# <emulator_dir>/history_matching/.
+do_history_matching: false
+history_matching_settings:
+  n_waves: 5
+  n_simulations: 50
+  n_test_samples: 10000
+  max_retries: 3
+  # stop once more than this fraction of a wave's candidates is NROY
+  frac_nroy_stop: 0.9
+  threshold: 3.0
+  rank: 1
+  # model-discrepancy std as a fraction of each observed value
+  model_discrepancy_frac: 0.0
+  # kernel_density_estimation data_items are judged against a KDE of their data_points:
+  # hdr (probability-calibrated, handles several modes) or likelihood_ratio
+  kde_implausibility: hdr
+  scaling_factor: 0.1
+  refit_emulator_on_last_wave: true
+  refit_on_all_data: true
+  random_seed: 0
+  # fraction of each wave's runs held out to score original vs refitted emulator (R2 in
+  # summary.json); 0 disables it
+  validation_fraction: 0.2
+  # save the refitted emulator (valid on the NROY box) to history_matching/refitted_emulator
+  save_refitted_emulator: true
+  # across-wave diagnostics: hm_summary.png + diag_*.png + diagnostics.json
+  diagnostics: true
+  # fixed reference sample for the NROY volume (smallest resolvable volume: 1/this)
+  n_reference_samples: 20000
+  # optional user hooks (setup / implausibility / allocation) changing what is judged and
+  # simulated, e.g. a population rule over several subjects; see the emulator docs
+  hooks_external_path: null
+  # save autoemulate's plots (per-wave NROY pair plots, per-parameter wave evolution)
+  plot: true
 
 plot_predictions: true

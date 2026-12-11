@@ -223,6 +223,28 @@ def case_dir_name(method, file_prefix, obs_file_prefix):
     return f'{method}_{file_prefix}_{obs_file_prefix}'
 
 
+def report_validity_refusals(sim_helper, stage):
+    """Print how many points an emulator refused for lying outside its validity domain.
+
+    Per rank, and only when something was refused: the counts are this process's share of
+    the evaluations, and summing them would need a collective that not every rank reaches
+    at the same point of an MCMC run. A large share means the optimiser or sampler kept
+    pushing out of the region -- the answer may lie at or beyond its edge.
+    """
+    report = getattr(sim_helper, 'validity_report', lambda: None)()
+    if not report or not report['n_outside_validity']:
+        return
+    try:
+        from libcuflynx.utilities.mpi_utils import get_MPI
+        rank = get_MPI().COMM_WORLD.Get_rank()
+    except Exception:                                    # pragma: no cover - no MPI at all
+        rank = 0
+    print(f'[emulator] {stage}, rank {rank}: {report["n_outside_validity"]} of '
+          f'{report["n_evaluated"]} parameter set(s) ({100 * report["share_outside_validity"]:.1f}%) '
+          f'were outside the emulator\'s NROY region and refused (infinite cost). If the '
+          f'best point sits at the region\'s edge, the optimum may lie beyond it.')
+
+
 class CVS0DParamID():
     """Parameter identification (calibration) for a 0D CVS model.
 
@@ -606,6 +628,8 @@ class CVS0DParamID():
                 self._write_best_fit_errors()
                 raise
             self._write_best_fit_errors()
+            report_validity_refusals(getattr(self.param_id, 'sim_helper', None), 'calibration')
+            self._check_best_point_against_validity_domain()
 
             # Some execution paths (or older optimiser flows) can finish without writing
             # the per-experiment full output dumps. Ensure they exist for downstream
@@ -700,6 +724,29 @@ class CVS0DParamID():
             cuflynx_study.update_study(self._study_inp, 'runs',
                                        {'dir': run_dir, 'method': method, 'status': status})
 
+    def _check_best_point_against_validity_domain(self):
+        """Say whether the best point sits at the edge of the emulator's NROY region.
+
+        Only when that region is in force (an emulator refitted by history matching, with
+        validity_domain on), and only on rank 0, which holds the best point; it calls the
+        emulator alone, so no other rank has to take part. A check that cannot run is
+        reported and skipped -- it must never cost the calibration its result.
+        """
+        if getattr(self, 'rank', 0) != 0:
+            return None
+        best = getattr(self.param_id, 'best_param_vals', None)
+        if best is None:
+            return None
+        try:
+            from libcuflynx.emulators.validity_edge_check import (check_best_point,
+                                                                  report_edge_check)
+            result = check_best_point(self.param_id, best)
+            report_edge_check(result, getattr(self.param_id, 'output_dir', None))
+            return result
+        except Exception as error:                       # pragma: no cover - defensive
+            print(f'[emulator] the NROY-edge check on the best point could not run: {error}')
+            return None
+
     def run_UQ(self, UQ_options=None):
         """Run uncertainty quantification (MCMC) on **this** object.
 
@@ -733,6 +780,7 @@ class CVS0DParamID():
             mcmc_object._init_mcmc(UQ_options, DEBUG=self.DEBUG)
         with self._run_recorded(UQ_CASE_METHOD, self.uq_output_dir):
             mcmc_object.run()
+        report_validity_refusals(getattr(mcmc_object, 'sim_helper', None), 'UQ')
 
     def mcmc_chain_path(self):
         """The MCMC chain of this study (rank 0; None elsewhere).
@@ -2418,7 +2466,9 @@ class ParamID():
                                            # None -> the helper takes what the emulator was
                                            # trained with (see _use_time_setting).
                                            out_of_bounds=self.emulator_settings.get(
-                                               'out_of_bounds'))
+                                               'out_of_bounds'),
+                                           validity_domain=self.emulator_settings.get(
+                                               'validity_domain'))
         return helper_cls
 
     def _configure_emulator(self):
@@ -2448,10 +2498,17 @@ class ParamID():
                 f'yet -- give them weight 0 if they are only there to be plotted, run with '
                 f'use_emulator: false, or drop those items.')
 
+        from libcuflynx.emulators.bc_inputs import configure_bc_inputs
+
+        # BC inputs come from the bundle, not from this run's settings: the run that uses an
+        # emulator need not repeat how it was trained. Their values come from this obs_data.
         bundle.check_matches(
-            fingerprint(self.param_id_info, self.obs_info, self.protocol_info, self.model_path),
-            param_entry_labels=param_entry_labels(self.param_id_info),
+            fingerprint(self.param_id_info, self.obs_info, self.protocol_info, self.model_path,
+                        bc_inputs=bundle.bc_inputs),
+            param_entry_labels=(list(param_entry_labels(self.param_id_info))
+                                + [item['label'] for item in bundle.bc_inputs]),
             feature_labels=emulated_feature_labels(self.obs_info))
+        configure_bc_inputs(self.sim_helper, self.protocol_info)
         bundle.check_quality(self._use_time_setting('min_r2', 0.9, bundle))
         self.sim_helper.set_obs_map(self.obs_info['const_idx_to_obs_idx'],
                                     num_obs=self.obs_info['num_obs'])
@@ -2559,6 +2616,10 @@ class ParamID():
         # set the protocol_info in the sim_helper so that the protocol traces can be accessed.
         self.sim_helper.set_protocol_info(self.protocol_info)
         apply_offline_pre_time(self.sim_helper, self.protocol_info, self.param_id_info)
+        if self.emulates_features:
+            # A new protocol may carry new values for the emulator's BC inputs.
+            from libcuflynx.emulators.bc_inputs import configure_bc_inputs
+            configure_bc_inputs(self.sim_helper, self.protocol_info)
         self._refresh_num_weighted_obs_tables()
 
     def set_prediction_info(self, prediction_info):
@@ -2851,6 +2912,7 @@ class ParamID():
             # set_param_vals these values have been expanded to one per model parameter, and a
             # modifier entry's expansion (theta * baseline) is not the theta it was trained on
             # -- so theta is handed over here, before any of that.
+            # Any BC inputs the emulator takes are appended by the helper from the protocol.
             self.sim_helper.set_theta(param_vals)
 
         # Run the protocol loop via the shared ProtocolExecutor.
@@ -2871,8 +2933,12 @@ class ParamID():
         )
 
         if not sim_success:
-            print('simulation failed with params...')
-            print(param_vals)
+            # An emulator refusing a point outside its validity domain takes this same path
+            # (infinite cost) but is not a failed simulation, and is counted rather than
+            # printed -- an optimiser can propose thousands of them.
+            if not getattr(self.sim_helper, 'last_run_outside_validity', False):
+                print('simulation failed with params...')
+                print(param_vals)
             return np.inf, [], []
 
         # Rebuild flat operands_outputs_list indexed by cumulative subexp_count,

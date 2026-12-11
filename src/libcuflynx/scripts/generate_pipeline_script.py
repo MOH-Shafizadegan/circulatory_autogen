@@ -26,6 +26,7 @@ Stages, each gated by its flag in the yaml::
 
     do_simulation   run the model and dump its outputs
     do_emulation    train a surrogate of the observable features
+    do_history_matching  rule out implausible parameters over that emulator
     do_sensitivity  Sobol indices
     do_calibration  parameter identification
     do_uq           MCMC        (or do_ia for Laplace identifiability)
@@ -238,7 +239,8 @@ def build_inp_data_dict(cfg, output_dir):
     # The emulator keys, which nothing copied before there was an emulator stage.
     # emulator_dir is resolved against this folder when it is relative, so a bundle
     # carrying a trained emulator stays self-contained wherever it is unpacked.
-    for key in ("do_emulation", "use_emulator", "emulator_settings"):
+    for key in ("do_emulation", "use_emulator", "emulator_settings",
+                "do_history_matching", "history_matching_settings"):
         if key in cfg:
             inp[key] = cfg[key]
     settings = inp.get("emulator_settings")
@@ -404,6 +406,29 @@ def main():
             print("  min_r2 refuses an emulator below it at use time; raise "
                   "emulator_settings.num_train_samples if these are weak.",
                   flush=True)
+
+    # ---- 2b) History matching ----------------------------------------------
+    # Over the emulator trained above (or one already in emulator_dir). Every rank
+    # takes part: rank 0 drives autoemulate's workflow, the rest run its simulations.
+    if cfg.get("do_history_matching"):
+        print("=== history matching ===", flush=True)
+        EmulatorTrainer = ca_from("emulators.emulator_trainer", "EmulatorTrainer")
+        hm = ca_import("emulators.history_matching")
+
+        hm_trainer = EmulatorTrainer.init_from_dict(inp)
+        hm_bundle = hm.load_bundle_for(
+            hm_trainer, min_r2=(inp.get("emulator_settings") or {}).get("min_r2"))
+        settings = inp.get("history_matching_settings") or {}
+        workflow = hm.run_history_matching(hm_trainer, hm_bundle, settings,
+                                           comm=hm_trainer.comm)
+        if workflow is not None:
+            summary = hm.save_results(
+                workflow, hm_bundle, hm_trainer, settings,
+                os.path.join(output_dir, "history_matching"),
+                params_for_id_path=inp.get("params_for_id_path"))
+            for wave in summary["waves"]:
+                print("  wave %d: %d/%d NROY" % (wave["wave"], wave["n_nroy"],
+                                                 wave["n_candidates"]), flush=True)
 
     # ---- 3) Sensitivity analysis ------------------------------------------
     if cfg.get("do_sensitivity"):

@@ -131,7 +131,8 @@ def get_simulation_helper(model_path: str = None, solver: str = None,
                           model_type: str = None, dt: float = None, sim_time: float = None,
                           solver_info: dict = None, pre_time: float = 0.0,
                           use_emulator: bool = False, emulator_dir: str = None,
-                          emulator_bundle=None, out_of_bounds: str = None):
+                          emulator_bundle=None, out_of_bounds: str = None,
+                          validity_domain: str = None):
     """Create a `SimulationHelper` for the requested solver.
 
     Returns the appropriate backend (Myokit, libOpenCOR, SciPy, CasADi, ...) based on
@@ -173,6 +174,8 @@ def get_simulation_helper(model_path: str = None, solver: str = None,
             ``emulator_dir``.
         out_of_bounds: What the emulator does off its training box: 'error', 'warn' or 'clip'.
             None (the default) takes what the emulator was trained with, else 'error'.
+        validity_domain: Whether the emulator refuses parameters outside the region it is
+            valid in -- 'auto', 'none' or 'nroy' (None: what it was trained with, else 'auto').
 
     Returns:
         SimulationHelper: The backend instance for the requested solver.
@@ -189,7 +192,8 @@ def get_simulation_helper(model_path: str = None, solver: str = None,
             raise RuntimeError(_unavailable_message('emulator', 'use_emulator'))
         return EmulatorSimulationHelper(emulator_dir, dt, sim_time, solver_info,
                                         pre_time=pre_time, bundle=emulator_bundle,
-                                        out_of_bounds=out_of_bounds)
+                                        out_of_bounds=out_of_bounds,
+                                        validity_domain=validity_domain)
 
     # Define valid solver types
     cellml_solvers = ['CVODE_myokit', 'CVODE_libopencor', 'BE_batched_c', 'CVODES_batched_c']
@@ -302,7 +306,8 @@ def get_simulation_helper_from_inp_data_dict(inp_data_dict):
     return get_simulation_helper(model_path=inp_data_dict["model_path"], solver=inp_data_dict["solver_info"]["solver"], model_type=inp_data_dict["model_type"], dt=inp_data_dict["dt"], sim_time=inp_data_dict["sim_time"], solver_info=inp_data_dict["solver_info"], pre_time=inp_data_dict["pre_time"],
                                  use_emulator=use_emulator, emulator_dir=emulator_dir,
                                  # None -> what the emulator was trained with.
-                                 out_of_bounds=emulator_settings.get("out_of_bounds"))
+                                 out_of_bounds=emulator_settings.get("out_of_bounds"),
+                                 validity_domain=emulator_settings.get("validity_domain"))
 
 __all__ = [
     "get_simulation_helper",

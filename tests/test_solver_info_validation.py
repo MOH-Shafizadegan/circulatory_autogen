@@ -524,11 +524,14 @@ def run(solver_info):
     assert {'MaximumStep', 'rtol', 'atol'} <= _setting_names_read(genuinely_read)
 
 
+from libcuflynx.emulators.history_matching import KDE_METHODS  # noqa: E402
+
+
 def test_analysis_options_schema_well_formed():
     """The non-calibration analysis modes (sensitivity, UQ, identifiability) expose their option
     blocks the same way, so a tool can auto-populate their settings forms too."""
     assert set(ANALYSIS_OPTIONS) == {'sensitivity_analysis', 'uq', 'identifiability_analysis',
-                                     'emulation', 'param_reduction'}
+                                     'emulation', 'param_reduction', 'history_matching'}
     for mode, meta in ANALYSIS_OPTIONS.items():
         assert meta.get('label') and meta.get('enable_flag') and meta.get('options_key')
         _assert_descriptors_well_formed(mode, meta.get('options'))
@@ -566,9 +569,9 @@ def test_analysis_options_schema_well_formed():
     assert names('emulation') == {
         'emulator_dir', 'model_serialiser', 'models', 'num_train_samples', 'reuse_samples',
         'sample_type', 'num_stages', 'frac_per_stage', 'method_per_stage', 'weight_per_stage',
-        'log_scale_params', 'random_seed', 'test_fraction', 'n_splits', 'n_iter',
-        'classifier_n_iter', 'tuning_metric', 'min_r2', 'out_of_bounds', 'fd_rel_step',
-        'include_prediction_items'}
+        'feature_bounds', 'log_scale_params', 'random_seed', 'test_fraction', 'n_splits',
+        'n_iter', 'classifier_n_iter', 'tuning_metric', 'min_r2', 'out_of_bounds', 'fd_rel_step',
+        'include_prediction_items', 'validity_domain', 'emulated_params_to_change'}
     # read by ParamReduction.from_options, which takes its names and defaults from here
     # (tests/test_parameter_reduction.py checks each is read by a method); the two paths say
     # which Sobol run to read and where the reduced params_for_id goes.
@@ -579,10 +582,20 @@ def test_analysis_options_schema_well_formed():
         'sensitivity_dir',
         'output_dir'}
     assert ANALYSIS_OPTIONS['param_reduction']['options_key'] == 'param_reduction_options'
+    # Each is a HistoryMatchingWorkflow / run_waves argument, bar model_discrepancy_frac,
+    # kde_implausibility (how a KDE data_item is judged), validation_fraction and
+    # save_refitted_emulator (scoring and saving the refit) and plot.
+    assert names('history_matching') == {
+        'n_waves', 'n_simulations', 'n_test_samples', 'max_retries', 'frac_nroy_stop',
+        'threshold', 'rank', 'model_discrepancy_frac', 'kde_implausibility', 'scaling_factor',
+        'refit_emulator_on_last_wave', 'refit_on_all_data', 'random_seed',
+        'validation_fraction', 'save_refitted_emulator', 'diagnostics',
+        'n_reference_samples', 'hooks_external_path', 'plot'}
     assert analysis_options('not_a_mode') == []
     # the enabling flags match the documented user_inputs feature flags
     assert {m['enable_flag'] for m in ANALYSIS_OPTIONS.values()} == {
-        'do_sensitivity', 'do_uq', 'do_ia', 'do_emulation', 'do_param_reduction'}
+        'do_sensitivity', 'do_uq', 'do_ia', 'do_emulation', 'do_param_reduction',
+        'do_history_matching'}
     # Emulation alone carries a second flag, because it has a train step and a use step:
     # do_emulation fits the surrogate, use_emulator makes the analyses evaluate it (#333).
     assert ANALYSIS_OPTIONS['emulation']['use_flag'] == 'use_emulator'
@@ -924,6 +937,10 @@ def test_closed_set_analysis_options_are_enums_with_choices():
         # -> EmulatorBundle.check_bounds. 'error' is the default deliberately: outside its
         # training box an emulator extrapolates with no error estimate at all.
         ('emulation', 'out_of_bounds'): ['error', 'warn', 'clip'],
+        # -> EmulatorSimulationHelper._resolve_validity (raises ValueError otherwise)
+        ('emulation', 'validity_domain'): ['auto', 'none', 'nroy'],
+        # -> history_matching.observation_specs (raises ValueError otherwise)
+        ('history_matching', 'kde_implausibility'): list(KDE_METHODS),
     }
     for (mode, name), choices in expected.items():
         opt = _option(mode, name)

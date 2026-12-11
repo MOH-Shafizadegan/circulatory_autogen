@@ -116,6 +116,7 @@ cuflynx-upgrade = "libcuflynx.upgrade:main"
 # Not a pipeline stage: downloads module libraries ahead of use (an offline or HPC machine).
 cuflynx-modules = "libcuflynx.scripts.modules_script:main"
 cuflynx-train-emulator = "libcuflynx.scripts.train_emulator_run_script:main"
+cuflynx-history-matching = "libcuflynx.scripts.history_matching_run_script:main"
 cuflynx-plot = "libcuflynx.scripts.plot_param_id_script:main"
 # Writes a folder that reproduces a configuration: the model, the observations, the
 # parameter bounds, the config, and a run_pipeline.py that drives every stage its do_*
