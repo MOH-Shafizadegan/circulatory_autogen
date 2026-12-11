@@ -1,0 +1,10 @@
+{
+ "schema_version": 1,
+ "global": {
+  "x_init_benchmark": {"value": 0, "units": "dimensionless", "data_reference": "None"},
+  "y_init_benchmark": {"value": 0, "units": "dimensionless", "data_reference": "None"},
+  "p_benchmark": {"value": 1, "units": "dimensionless", "data_reference": "None"},
+  "q_benchmark": {"value": 1, "units": "dimensionless", "data_reference": "None"},
+  "u_bc_benchmark": {"value": 1, "units": "dimensionless", "data_reference": "None"}
+ }
+}

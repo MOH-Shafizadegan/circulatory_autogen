@@ -602,7 +602,8 @@ def load_bundle_for(trainer, min_r2=None):
                     trainer.pid.protocol_info, trainer.pid.model_path, bc_inputs=bc_inputs),
         param_entry_labels=([str(label) for label in _param_labels(trainer.pid)]
                             + [item['label'] for item in bc_inputs]),
-        feature_labels=trainer.feature_labels)
+        # the data_item features: prediction features, if any, follow them
+        feature_labels=getattr(trainer, 'data_feature_labels', trainer.feature_labels))
     bundle.check_quality(min_r2)
     if not getattr(bundle.model, 'supports_uq', False) \
             or not hasattr(bundle.model, 'predict_mean_and_variance'):

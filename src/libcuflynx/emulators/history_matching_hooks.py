@@ -225,8 +225,7 @@ class HookContext:
         pid = self._trainer.pid
         parser = ObsAndParamDataParser()
         parsed = parser.parse_obs_data_json(
-            param_id_obs_path=str(obs_path), pre_time=getattr(pid, 'pre_time', None),
-            sim_time=getattr(pid, 'sim_time', None), model_type=getattr(pid, 'model_type', None),
+            param_id_obs_path=str(obs_path), model_type=getattr(pid, 'model_type', None),
             method=(getattr(pid, 'solver_info', None) or {}).get('method'))
         dt = getattr(pid, 'dt', 0.01)
         with tempfile.TemporaryDirectory() as scratch:

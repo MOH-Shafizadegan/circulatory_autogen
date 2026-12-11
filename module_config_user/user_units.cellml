@@ -313,7 +313,7 @@
         <unit exponent="2" prefix="milli" units="volt"/>
     </units>
     <units name="per_millivolt">
-        <unit exponent="-1" units="millivolt"/>
+        <unit exponent="-1" prefix="milli" units="volt"/>
     </units>
     <units name="millimolar_per_millisecond">
         <unit units="millimolar"/>

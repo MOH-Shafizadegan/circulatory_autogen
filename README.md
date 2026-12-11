@@ -107,6 +107,7 @@ Each pipeline stage also has a console command, all configured from
 | `cuflynx-sensitivity` | Sobol sensitivity analysis |
 | `cuflynx-identifiability` | Laplace / profile-likelihood identifiability |
 | `cuflynx-train-emulator` | train a surrogate of the obs features |
+| `cuflynx-history-matching` | history matching over a trained emulator (rules out implausible parameter regions) |
 | `cuflynx-plot` | plot calibration results |
 | `cuflynx-generate-pipeline` | write a self-contained, movable bundle that reruns the study |
 | `cuflynx-couple` | run a generated C++ model coupled to its external Python models (e.g. FEniCS); `--check` lists what is exchanged |

@@ -164,7 +164,7 @@ def test_sobol_on_an_emulator_accepts_a_zero_weighted_series(monkeypatch):
     """Sobol had its own copy of the scalar-only rule, without the weight exemption, so an
     obs_data that trained an emulator could not then be analysed on it."""
     import libcuflynx.emulators.emulator_bundle as eb
-    monkeypatch.setattr(eb, 'fingerprint', lambda *a: None)
+    monkeypatch.setattr(eb, 'fingerprint', lambda *a, **k: None)
     SobolSA, sa, helper, calls = _sobol_with(_obs_info(['constant', 'series'], [0.0], [1]))
     SobolSA._configure_emulator(sa, helper)
     assert calls == ['matches', 'quality', 'map']
@@ -172,7 +172,7 @@ def test_sobol_on_an_emulator_accepts_a_zero_weighted_series(monkeypatch):
 
 def test_sobol_on_an_emulator_still_refuses_a_weighted_series(monkeypatch):
     import libcuflynx.emulators.emulator_bundle as eb
-    monkeypatch.setattr(eb, 'fingerprint', lambda *a: None)
+    monkeypatch.setattr(eb, 'fingerprint', lambda *a, **k: None)
     SobolSA, sa, helper, _ = _sobol_with(_obs_info(['constant', 'series'], [1.0], [1]))
     with pytest.raises(ValueError, match=r'\[1\]'):
         SobolSA._configure_emulator(sa, helper)

@@ -410,7 +410,7 @@ def test_kde_items_from_the_real_parser(tmp_path, fixture):
 
     path = os.path.join(os.path.dirname(__file__), 'test_inputs', fixture)
     parser = ObsAndParamDataParser()
-    parsed = parser.parse_obs_data_json(param_id_obs_path=path, pre_time=0.0, sim_time=1.0,
+    parsed = parser.parse_obs_data_json(param_id_obs_path=path,
                                         model_type='cellml')
     obs_info = parser.process_obs_info(gt_df=parsed['gt_df'], output_dir=str(tmp_path),
                                        dt=0.01)

@@ -18,7 +18,7 @@ multiplying a calibrated parameter::
     dy/dt = -3y + q            ->  y_ss = q / 3
 
 ``u_bc`` is set by ``params_to_change["benchmark/u_bc"]`` and calibrated ``(p, q)`` come from
-``Simple_ODE_BC_params_for_id.csv``. The second exemplar is ``3compartment`` with the terminal
+``Simple_ODE_BC_params_for_id.json``. The second exemplar is ``3compartment`` with the terminal
 (outflow) resistance ``systemic_T/R_T`` as the BC.
 """
 import copy
@@ -93,13 +93,13 @@ def _bc_config(base_user_inputs, tmp_path, obs_path=None, **overrides):
     config = base_user_inputs.copy()
     config.update({
         'file_prefix': 'Simple_ODE_BC',
-        'input_param_file': 'Simple_ODE_BC_parameters.csv',
+        'input_param_file': 'Simple_ODE_BC_parameters.json',
         'model_type': 'cellml',
         'solver': 'CVODE_myokit',
         'resources_dir': TEST_INPUTS,
         'external_modules_dir': BC_MODULES,
         'param_id_obs_path': obs_path or os.path.join(TEST_INPUTS, 'Simple_ODE_BC_obs_data.json'),
-        'params_for_id_path': os.path.join(TEST_INPUTS, 'Simple_ODE_BC_params_for_id.csv'),
+        'params_for_id_path': os.path.join(TEST_INPUTS, 'Simple_ODE_BC_params_for_id.json'),
         'param_id_output_dir': str(tmp_path / 'param_id_output'),
         'generated_models_dir': str(tmp_path / 'generated_models'),
         'param_id_method': 'genetic_algorithm',
@@ -110,7 +110,7 @@ def _bc_config(base_user_inputs, tmp_path, obs_path=None, **overrides):
         'do_uq': False,
         'do_ia': False,
         'plot_predictions': False,
-        'solver_info': {'MaximumStep': 0.01, 'MaximumNumberOfSteps': 5000},
+        'solver_info': {'MaximumStep': 0.01},
         'emulator_settings': {'emulator_dir': str(tmp_path / 'emulator'), 'min_r2': 0.5},
     })
     config.update(overrides)
@@ -133,8 +133,7 @@ def _parse_infos(config, scratch):
     os.makedirs(scratch, exist_ok=True)
     parser = ObsAndParamDataParser()
     parsed = parser.parse_obs_data_json(
-        param_id_obs_path=config['param_id_obs_path'], pre_time=config['pre_time'],
-        sim_time=config['sim_time'], model_type=config['model_type'],
+        param_id_obs_path=config['param_id_obs_path'], model_type=config['model_type'],
         method=config['solver_info'].get('method'))
     obs_info = parser.process_obs_info(gt_df=parsed['gt_df'], output_dir=scratch,
                                        dt=config['dt'])
@@ -619,10 +618,10 @@ def test_terminal_resistance_as_an_input_on_the_3compartment_model(
         cfg = base_user_inputs.copy()
         cfg.update({
             'file_prefix': '3compartment',
-            'input_param_file': '3compartment_parameters.csv',
+            'input_param_file': '3compartment_parameters.json',
             'resources_dir': resources_dir,
             'param_id_obs_path': os.path.join(TEST_INPUTS, '3compartment_bc_obs_data.json'),
-            'params_for_id_path': os.path.join(resources_dir, '3compartment_params_for_id.csv'),
+            'params_for_id_path': os.path.join(resources_dir, '3compartment_params_for_id.json'),
             'param_id_output_dir': os.path.join(root, 'param_id_output'),
             'generated_models_dir': os.path.join(root, 'generated_models'),
             'param_id_method': 'genetic_algorithm',
