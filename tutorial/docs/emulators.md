@@ -343,10 +343,38 @@ from the obs_data. Those analyses vary θ only; the BCs stay at the obs_data's v
     At the nominal BC both are accurate. The emulator without the input is refused as stale at
     the new BC, which is what saves you from that 44%.
 
-!!! warning "One value per BC, across all experiments"
-    A listed BC is a single input. An obs_data that gives it different values in different
-    experiments (`[[1.0], [1.5]]`) is refused: emulating a BC per experiment is not supported
-    yet. Give it one value everywhere, or leave it out of the list.
+### One BC, different values per experiment: `key` and `at`
+
+A listed BC is one input, and one input holds one value. When a BC takes different values in
+different experiments or sub-experiments of a protocol, for example a respiratory period that
+is spontaneous in most sub-experiments and paced in the last, list it once per group of
+positions that share a value:
+
+```yaml
+emulator_settings:
+  emulated_params_to_change:
+    T_resp_spont: {key: lung/T_resp, at: [[0], [1], [2], [3], [4], [5, 0]], range: [3.0, 6.5]}
+    T_resp_paced: {key: lung/T_resp, at: [[5, 1]],                          range: [2.0, 4.0]}
+    stim_start:   {key: stim.events[0].start, at: [[2, 0]],                 range: [80, 140]}
+```
+
+* The entry's name (`T_resp_spont`) is the input's label. `key` is what it varies: a
+  `params_to_change` name or a `protocol_shapes` field, as in the table above. Without `key`,
+  the name is the key, which is how every existing entry keeps working.
+* `at` lists the `[experiment, sub_experiment]` positions the input sets, and `[j]` means every
+  sub-experiment of experiment *j*. Only those positions are written in training and read at
+  use; every other position keeps its fixed value and is still fingerprinted. Without `at`,
+  the input sets the BC everywhere it appears (one value for all), as before.
+* **Shape fields with `at`.** A `protocol_shapes` entry is used *by name*, so the same step or
+  pulse can drive several experiments. An input on one of its fields with an `at` gets **its
+  own copy of the shape**, named `<shape>@<positions>`, and only its positions are pointed at
+  the copy. Varying a step's `start` in experiment 2 then leaves every other experiment on the
+  original step. Inputs on different fields of one shape at the same positions share one copy.
+  Copies are made whenever the protocol is written or fingerprinted, never saved into an
+  obs_data, and a step's times stay relative to the sub-experiment it starts in.
+* Refused, by name: an `at` position where the BC does not appear; positions of one input that
+  hold different values in the obs_data being read; two inputs writing the same position; and
+  inputs on one shape with overlapping but different `at`, or one with `at` and one without.
 
 Values driven by a tabular `protocol_traces` waveform cannot be listed. Vary a
 `protocol_shapes` field instead, or give the entry numeric values.
@@ -434,6 +462,7 @@ the autoemulate argument of the same name.
 | `save_refitted_emulator` | true | save the refitted emulator as a bundle valid on the NROY box |
 | `diagnostics` | true | record and plot behaviour across waves (see below) |
 | `n_reference_samples` | 20000 | fixed sample used to measure the NROY volume (smallest resolvable volume: 1/this) |
+| `hooks_external_path` | none | Python file of user hooks changing what is judged and simulated (see [User hooks](#user-hooks-what-is-judged-and-what-is-simulated)) |
 | `plot` | true | save the plots below |
 
 Some details:
@@ -713,6 +742,92 @@ Two cautions:
   genetic algorithm, CMA-ES or MCMC on a refitted emulator, and start them inside the region,
   e.g. from the narrowed params_for_id or `nroy_samples.csv`.
 
+### History matching an emulator with BC inputs
+
+An emulator with [boundary conditions as inputs](#boundary-conditions-as-inputs-emulated_params_to_change)
+is history matched over **θ only**. The BCs are the experiment's known conditions, not
+something to infer. By default every candidate is judged, and every chosen candidate simulated,
+**at this run's own BC values** (from its obs_data). The refitted emulator keeps the BCs' full
+trained ranges, and records the BC values its NROY region was found at (`bc_values` in its
+`validity_domain`). A later calibration on it judges region membership at those BCs.
+
+### User hooks: what is judged and what is simulated
+
+Some studies need a different rule. A **population** study, say, judges each candidate against
+several subjects, each measured at its own BCs. That rule is the study's science, so it lives in
+the study's own file, given by `history_matching_settings.hooks_external_path`. Everything else
+(waves, refits, held-out validation, outputs, plots, diagnostics) stays CA's.
+
+Mark functions with the decorators from `libcuflynx.emulators.history_matching_hooks`, each
+optional:
+
+| Hook | Signature | Default without it |
+|---|---|---|
+| `@hm_setup` | `setup(ctx) -> state`, once before the first wave; the result is `ctx.state` | none |
+| `@hm_implausibility` | `implausibility(ctx, theta) -> I` or `(I, info)`: one value per candidate (NROY when `I <= threshold`), plus optional per-candidate arrays | the rank-th largest per-feature implausibility at the run's BCs |
+| `@hm_allocation` | `allocate(ctx, theta_nroy, n) -> rows` or `(theta_rows, bc_rows)`: which runs to spend on the NROY candidates, and at which BCs | `n` NROY candidates at random, at the run's BCs |
+
+`theta` is always `(n, n_params)` in model units. The context `ctx` gives the hooks:
+
+* `ctx.evaluate(theta, bc_values=None)`: the current emulator's mean and variance, at the run's
+  BCs or the ones given (one row for all, or one per candidate);
+* `ctx.default_implausibility(theta, bc_values=None, specs=None)`: the standard rule, against
+  any observations at any BCs;
+* `ctx.observations(obs_path)`: another obs_data file (another subject) read through the same
+  parser, giving `specs`, `bc_values`, and plain `values`/`stds`/`judged` arrays. It is
+  refused if its data items differ from the emulator's features or a BC lies outside the
+  trained range. With `allow_missing=True`, a subject lacking some of the items (a measurement
+  not taken) is judged only on the items it has;
+* `ctx.implausibility(theta)`: the rule in force (yours or the standard one), as `(I, info)`;
+* `ctx.threshold`, `ctx.rank`, `ctx.settings` (your own keys may go in
+  `history_matching_settings`), `ctx.specs`, `ctx.bc_values`, and the parameter and BC labels
+  and boxes.
+
+A population rule in a few lines: plausible if plausible for **at least one** subject, each at
+its own BCs, with each candidate simulated at its best subject's BCs:
+
+```python
+# population_hooks.py
+import glob
+import numpy as np
+from libcuflynx.emulators.history_matching_hooks import hm_allocation, hm_implausibility, hm_setup
+
+@hm_setup
+def subjects(ctx):
+    return [ctx.observations(path, allow_missing=True)
+            for path in sorted(glob.glob(ctx.settings["subject_glob"]))]
+
+@hm_implausibility
+def union(ctx, theta):
+    per_subject = np.array([ctx.default_implausibility(theta, s.bc_values, s.specs)
+                            for s in ctx.state])
+    return per_subject.min(axis=0), {"owner": per_subject.argmin(axis=0)}
+
+@hm_allocation
+def at_owner(ctx, theta_nroy, n):
+    _, info = ctx.implausibility(theta_nroy)
+    picks = np.random.default_rng(0).permutation(len(theta_nroy))[:n]
+    return theta_nroy[picks], np.array([ctx.state[o].bc_values for o in info["owner"][picks]])
+```
+
+```yaml
+history_matching_settings:
+  hooks_external_path: population_hooks.py
+  subject_glob: patient_dirs/patient_*/resources/*_obs_data_*.json
+  rank: 2
+```
+
+With an implausibility hook:
+
+* The run prints which hooks it loaded.
+* The **refitted emulator carries no NROY region**, because your rule cannot be re-run when the
+  emulator is used later; its use is limited by its box.
+* **NROY verdicts against the truth** (`diag_decisions.png`, panel E of the comparison figure)
+  are left out, because a single held-out run cannot be checked against a population rule. The
+  other diagnostics are drawn as usual, with "which feature ruled candidates out" reduced to
+  your rule's one column.
+* Hooks run on MPI rank 0. The simulations they ask for are spread over every rank as usual.
+
 ### What to watch
 
 * **The emulator's variance drives everything.** If the emulator is very uncertain, 3σ covers
@@ -726,10 +841,6 @@ Two cautions:
   criteria are not yet supported.
 * `do_history_matching: true` also runs this step inside a `cuflynx-generate-pipeline`
   bundle, right after emulator training.
-* History matching does not yet support an emulator with
-  [boundary conditions as inputs](#boundary-conditions-as-inputs-emulated_params_to_change)
-  (`emulated_params_to_change`). It is refused with that reason. Train one without them for
-  history matching.
 
 ## When CA refuses
 

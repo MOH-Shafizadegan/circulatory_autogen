@@ -5,6 +5,29 @@ next release; add to that section as you land a change.
 
 ## Unreleased
 
+### Added — per-experiment BC inputs, and user hooks for history matching
+
+`emulated_params_to_change` entries take `key` and `at`: one BC can be several emulator inputs,
+each setting only its `[experiment, sub_experiment]` positions (`[j]` = every sub-experiment of
+j), e.g. a spontaneous and a paced respiratory period. An input on a `protocol_shapes` field with
+`at` gets its own copy of the shape (`<shape>@<positions>`), so varying a step's start in one
+experiment leaves the others on the original; inputs on one shape at the same positions share
+the copy. Entries without `key`/`at` behave, and fingerprint, exactly as before.
+
+History matching now works with an emulator that has BC inputs: candidates are θ only, judged
+and simulated at the run's own BC values by default, and the refitted emulator records those
+values with its NROY region. `history_matching_settings.hooks_external_path` loads user hooks
+(`@hm_setup`, `@hm_implausibility`, `@hm_allocation` from
+`libcuflynx.emulators.history_matching_hooks`) that change what is judged and which runs (and at
+which BCs) are simulated, e.g. a population rule over several subjects. `HookContext` gives them
+the emulator, the standard rule and a reader for other obs_data files
+(`observations(path, allow_missing=True)` judges a subject that lacks some items on the ones it
+has). Under an implausibility
+hook the refitted emulator carries no NROY region and verdict diagnostics are omitted.
+
+Also fixed: the final-vs-original comparison divided by zero when the original emulator's error
+on a feature was exactly zero.
+
 ### Added — keep calibration and UQ inside the refitted emulator's NROY region
 
 The emulator history matching refits now carries its NROY region (`validity_domain` in its

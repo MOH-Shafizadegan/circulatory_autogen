@@ -113,6 +113,10 @@ def compute_diagnostics(workflow, bundle, prior_mins, prior_maxs, seed=0):
     specs = workflow.ca_specs
     feature_labels = [str(label) for label in bundle.feature_labels]
     sigma = observation_sigma(specs)
+    # Under a user implausibility hook a held-out run's "true verdict" against the run's own
+    # observations is not the rule that judged it (a population rule needs every subject), so
+    # the verdict counts are left out rather than reported against the wrong rule.
+    judged_by_hook = bool(getattr(workflow, 'ca_hooks', {}).get('implausibility'))
     active = np.isfinite(sigma) & (sigma > 0)
     rng = np.random.default_rng(seed)
 
@@ -131,9 +135,10 @@ def compute_diagnostics(workflow, bundle, prior_mins, prior_maxs, seed=0):
                 entry[f'coverage_{name}'] = {
                     str(k): v for k, v in _coverage(error, held[f'var_{name}'],
                                                     active).items()}
-                entry[f'decisions_{name}'] = _decisions(
-                    workflow, specs, y_true, np.asarray(held[f'mean_{name}']),
-                    np.asarray(held[f'var_{name}']))
+                if not judged_by_hook:
+                    entry[f'decisions_{name}'] = _decisions(
+                        workflow, specs, y_true, np.asarray(held[f'mean_{name}']),
+                        np.asarray(held[f'var_{name}']))
         waves.append(entry)
 
     drivers = []
@@ -146,7 +151,12 @@ def compute_diagnostics(workflow, bundle, prior_mins, prior_maxs, seed=0):
     for row in reference:
         row['range_fraction'] = ((np.asarray(row['q95']) - np.asarray(row['q05']))
                                  / span).tolist()
+    n_columns = len(drivers[0]['shares']) if drivers and drivers[0]['shares'] else 0
+    driver_labels = (feature_labels if n_columns in (0, len(feature_labels))
+                     else ['implausibility (user hook)'][:n_columns])
     return {'feature_labels': feature_labels,
+            'driver_labels': driver_labels,
+            'judged_by_hook': judged_by_hook,
             'param_labels': [str(label) for label in bundle.meta['param_entry_labels']],
             'sigma_obs': sigma.tolist(),
             'threshold': float(workflow.threshold), 'rank': int(workflow.rank),
@@ -154,7 +164,8 @@ def compute_diagnostics(workflow, bundle, prior_mins, prior_maxs, seed=0):
                                     if getattr(workflow, 'ca_reference_x', None) is not None
                                     else 0),
             'waves': waves, 'drivers': drivers, 'reference': reference,
-            'final_comparison': compare_final_emulator(workflow, seed=seed)}
+            'final_comparison': compare_final_emulator(workflow, seed=seed,
+                                                       verdicts=not judged_by_hook)}
 
 
 def save_diagnostics(diagnostics, path):
@@ -238,7 +249,7 @@ def plot_coverage(diagnostics, path):
 def plot_decisions(diagnostics, path):
     """The emulators' NROY verdicts on the held-out runs against the true verdicts."""
     import matplotlib.pyplot as plt
-    scored = _scored(diagnostics)
+    scored = [w for w in _scored(diagnostics) if 'decisions_refitted' in w]
     if not scored:
         return False
     fig, ax = plt.subplots(figsize=(1.6 + 1.3 * len(scored), 4))
@@ -327,7 +338,7 @@ def plot_drivers(diagnostics, path):
     drivers = diagnostics['drivers']
     if not drivers:
         return False
-    labels = diagnostics['feature_labels']
+    labels = diagnostics.get('driver_labels') or diagnostics['feature_labels']
     fig, ax = plt.subplots(figsize=(1.6 + 0.9 * len(drivers), 4))
     colours = plt.get_cmap('tab10' if len(labels) <= 10 else 'tab20')
     bottom = np.zeros(len(drivers))
@@ -393,7 +404,7 @@ def plot_summary(diagnostics, path):
     ax.set_title('Uncertainty calibration', fontsize=10)
 
     ax = axes[1, 1]
-    if scored:
+    if scored and all('decisions_refitted' in w for w in scored):
         for k, name in enumerate(('original', 'refitted')):
             bottom = np.zeros(len(scored))
             for outcome, colour in DECISION_COLOURS.items():
@@ -511,7 +522,7 @@ def _decision_rates(counts):
             **counts}
 
 
-def compare_final_emulator(workflow, seed=0):
+def compare_final_emulator(workflow, seed=0, verdicts=True):
     """The emulator after history matching against the one it started from, fairly.
 
     Test points: every wave's held-out runs, pooled. No emulator was ever fitted on them --
@@ -541,8 +552,9 @@ def compare_final_emulator(workflow, seed=0):
     predictions = {name: workflow.ca_predict(model, x) for name, model in
                    (('original', workflow.ca_original_emulator), ('final', workflow.emulator))}
     errors = {name: mean - y_true for name, (mean, _) in predictions.items()}
-    truth = workflow._create_nroy_mask(torch.as_tensor(
+    truth = (workflow._create_nroy_mask(torch.as_tensor(
         implausibility_matrix(specs, y_true, np.zeros_like(y_true)))).cpu().numpy()
+        if verdicts else np.zeros(len(y_true), dtype=bool))
 
     def scope(rows):
         out = {'n_points': int(rows.sum())}
@@ -550,22 +562,33 @@ def compare_final_emulator(workflow, seed=0):
             return out
         for name, (mean, var) in predictions.items():
             out[name] = _metrics(errors[name][rows], var[rows], sigma, active)
-            out[name]['decisions'] = _decision_rates(
-                _decisions(workflow, specs, y_true[rows], mean[rows], var[rows]))
+            if verdicts:
+                out[name]['decisions'] = _decision_rates(
+                    _decisions(workflow, specs, y_true[rows], mean[rows], var[rows]))
         # Paired: the same resampled points for both emulators.
         rng = np.random.default_rng(seed)
         eo, ef = errors['original'][rows][:, active], errors['final'][rows][:, active]
         picks = rng.integers(0, len(eo), size=(BOOTSTRAP_RESAMPLES, len(eo)))
-        ratio = (np.sqrt(np.mean(ef[picks] ** 2, axis=1))
-                 / np.sqrt(np.mean(eo[picks] ** 2, axis=1)))           # (B, features)
-        point_ratio = np.sqrt(np.mean(ef ** 2, axis=0)) / np.sqrt(np.mean(eo ** 2, axis=0))
+        # A feature the original emulator got exactly right has no ratio (0/0 or x/0): NaN,
+        # not inf, so it drops out of the medians instead of dominating them.
+        with np.errstate(divide='ignore', invalid='ignore'):
+            boot_o = np.sqrt(np.mean(eo[picks] ** 2, axis=1))
+            ratio = np.sqrt(np.mean(ef[picks] ** 2, axis=1)) / np.where(boot_o > 0, boot_o,
+                                                                         np.nan)
+            rmse_o = np.sqrt(np.mean(eo ** 2, axis=0))
+            point_ratio = np.sqrt(np.mean(ef ** 2, axis=0)) / np.where(rmse_o > 0, rmse_o,
+                                                                       np.nan)
         out['rmse_ratio'] = point_ratio.tolist()
-        out['rmse_ratio_ci'] = [np.quantile(ratio, 0.025, axis=0).tolist(),
-                                np.quantile(ratio, 0.975, axis=0).tolist()]
-        median_ratio = np.median(ratio, axis=1)
-        out['rmse_ratio_median'] = float(np.median(point_ratio))
-        out['rmse_ratio_median_ci'] = [float(np.quantile(median_ratio, 0.025)),
-                                       float(np.quantile(median_ratio, 0.975))]
+        out['rmse_ratio_ci'] = [np.nanquantile(ratio, 0.025, axis=0).tolist(),
+                                np.nanquantile(ratio, 0.975, axis=0).tolist()]
+        with np.errstate(all='ignore'):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                median_ratio = np.nanmedian(ratio, axis=1)
+                out['rmse_ratio_median'] = float(np.nanmedian(point_ratio))
+                out['rmse_ratio_median_ci'] = [float(np.nanquantile(median_ratio, 0.025)),
+                                               float(np.nanquantile(median_ratio, 0.975))]
         out['win_rate'] = float(np.mean(np.abs(ef) < np.abs(eo)))
         out['win_rate_per_feature'] = np.mean(np.abs(ef) < np.abs(eo), axis=0).tolist()
         return out
@@ -642,7 +665,10 @@ def plot_final_comparison(diagnostics, path):
     points = comparison['points']
     eo = np.asarray(points['abs_error_over_sigma_original']).ravel()
     ef = np.asarray(points['abs_error_over_sigma_final']).ravel()
-    floor = max(1e-4, np.nanmin(np.concatenate([eo, ef])[np.concatenate([eo, ef]) > 0]))
+    both = np.concatenate([eo, ef])
+    positive = both[np.isfinite(both) & (both > 0)]
+    # Exact-zero errors cannot sit on a log axis: they are drawn at the smallest positive one.
+    floor = max(1e-4, float(positive.min())) if positive.size else 1e-4
     eo, ef = np.maximum(eo, floor), np.maximum(ef, floor)
     ax.scatter(eo, ef, s=8, alpha=0.4, color=REFITTED_COLOUR)
     limits = [floor, max(eo.max(), ef.max()) * 1.2]
@@ -670,7 +696,27 @@ def plot_final_comparison(diagnostics, path):
 
     # E. Decisions against the truth, as rates.
     ax = fig.add_subplot(grid[1, 1])
-    decisions = scope['final']['decisions']
+    if 'decisions' not in scope['final']:
+        ax.axis('off')
+        ax.text(0.5, 0.5, 'NROY verdicts against the truth are not shown:\nthe run was judged '
+                'by a user implausibility hook,\nwhich a single held-out run cannot be checked '
+                'against.', ha='center', va='center', fontsize=9, transform=ax.transAxes)
+        decisions = None
+    else:
+        decisions = scope['final']['decisions']
+    if decisions is not None:
+        _plot_verdict_rates(ax, scope, decisions)
+
+    _plot_summary_table(fig.add_subplot(grid[1, 2]), comparison)
+
+    fig.suptitle('Final emulator after history matching vs the original, on the same unseen '
+                 f'runs (n={scope["n_points"]}; {comparison["scope"]})', fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=200, bbox_inches='tight')
+    return True
+
+
+def _plot_verdict_rates(ax, scope, decisions):
     n_plausible = decisions['kept_correctly'] + decisions['wrongly_ruled_out']
     n_implausible = decisions['ruled_out_correctly'] + decisions['wrongly_kept']
     # The counts behind each rate: a rate over two runs reads like one over two hundred.
@@ -691,8 +737,9 @@ def plot_final_comparison(diagnostics, path):
     ax.set_title('E. NROY verdicts against the simulated truth', fontsize=10)
     ax.legend(fontsize=8)
 
-    # F. Summary table, both scopes.
-    ax = fig.add_subplot(grid[1, 2])
+
+def _plot_summary_table(ax, comparison):
+    """F. Summary table, both scopes."""
     ax.axis('off')
     rows = []
     for title, key in (('all held-out', 'all_held_out'),
@@ -712,9 +759,10 @@ def plot_final_comparison(diagnostics, path):
         rows.append(['  calibration |gap|', f'{o["calibration_error"]:.3f}',
                      f'{f["calibration_error"]:.3f}',
                      f'{f["calibration_error"] - o["calibration_error"]:+.3f}'])
-        rows.append(['  verdict accuracy', f'{o["decisions"]["accuracy"]:.2f}',
-                     f'{f["decisions"]["accuracy"]:.2f}',
-                     f'{f["decisions"]["accuracy"] - o["decisions"]["accuracy"]:+.2f}'])
+        if 'decisions' in o:
+            rows.append(['  verdict accuracy', f'{o["decisions"]["accuracy"]:.2f}',
+                         f'{f["decisions"]["accuracy"]:.2f}',
+                         f'{f["decisions"]["accuracy"] - o["decisions"]["accuracy"]:+.2f}'])
         rows.append(['  win rate (final closer)', '', f'{100 * part["win_rate"]:.0f}%', ''])
     table = ax.table(cellText=rows, loc='upper center', cellLoc='left',
                      colWidths=[0.46, 0.18, 0.18, 0.18])
@@ -722,12 +770,6 @@ def plot_final_comparison(diagnostics, path):
     table.set_fontsize(8)
     table.scale(1, 1.25)
     ax.set_title('F. Summary (lower RMSE, MAE, NLPD and |gap| are better)', fontsize=10)
-
-    fig.suptitle('Final emulator after history matching vs the original, on the same unseen '
-                 f'runs (n={scope["n_points"]}; {comparison["scope"]})', fontsize=12)
-    fig.tight_layout()
-    fig.savefig(path, dpi=200, bbox_inches='tight')
-    return True
 
 
 FIGURES['hm_emulator_comparison.png'] = plot_final_comparison

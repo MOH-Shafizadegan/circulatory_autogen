@@ -267,6 +267,9 @@ history_matching_settings:
   diagnostics: true
   # fixed reference sample for the NROY volume (smallest resolvable volume: 1/this)
   n_reference_samples: 20000
+  # optional user hooks (setup / implausibility / allocation) changing what is judged and
+  # simulated, e.g. a population rule over several subjects; see the emulator docs
+  hooks_external_path: null
   # save autoemulate's plots (per-wave NROY pair plots, per-parameter wave evolution)
   plot: true
 

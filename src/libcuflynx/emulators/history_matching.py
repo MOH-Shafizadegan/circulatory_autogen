@@ -278,13 +278,89 @@ def _workflow_class():
             impl = implausibility_matrix(self.ca_specs, means, variances)
             return torch.as_tensor(impl, dtype=torch.float32, device=pred_means.device)
 
+        # ---------------------------------------------------------- candidates
+        # Candidates live in theta (the params_for_id parameters). The emulator's inputs are
+        # theta *and* its BC inputs, so every prediction and simulation goes through full rows
+        # (theta, then the BCs) -- at the run's own BCs unless a hook chooses others.
+
+        def generate_samples(self, n, scaling_factor=0.1):
+            """autoemulate's candidate draw, scored by the rule in force (hook or standard)."""
+            if self.nroy_samples is None:
+                test_x = self.simulator.sample_inputs(n).to(self.device)
+            else:
+                test_x = self.cloud_sample(n, scaling_factor).to(self.device)
+            return test_x, self.ca_candidate_implausibility(test_x)
+
+        def ca_candidate_implausibility(self, theta_scaled):
+            """Implausibility of scaled theta candidates, as the matrix the NROY mask reads.
+
+            Per feature at the run's own BCs ``(n, n_features)`` by default; one column
+            ``(n, 1)`` from an implausibility hook (the mask then reads it at rank 1).
+            """
+            theta = self.ca_theta_model(theta_scaled)
+            if self.ca_hooks.get('implausibility'):
+                values, _ = self.ca_hook_implausibility(theta)
+                return torch.as_tensor(values[:, None], dtype=torch.float32)
+            mean, var = self.ca_evaluate_full(self.ca_context.full_inputs(theta))
+            return torch.as_tensor(implausibility_matrix(self.ca_specs, mean, var),
+                                   dtype=torch.float32)
+
+        def ca_hook_implausibility(self, theta):
+            """``(I, info)`` for model-unit theta: the user's hook, or the standard rule."""
+            hook = self.ca_hooks.get('implausibility')
+            if hook is None:
+                return self.ca_context.default_implausibility(theta), {}
+            out = hook(self.ca_context, np.asarray(theta, dtype=float))
+            values, info = (out if isinstance(out, tuple) else (out, {}))
+            values = np.asarray(values, dtype=float).reshape(-1)
+            if len(values) != len(theta):
+                raise ValueError(f'the implausibility hook returned {len(values)} value(s) for '
+                                 f'{len(theta)} candidate(s); return one per candidate.')
+            return values, dict(info or {})
+
+        def ca_theta_model(self, theta_scaled):
+            return _unscale_scaled_x(self, theta_scaled)
+
+        def ca_scale_full(self, rows):
+            shift = np.asarray(self.ca_x_scale['shift'], dtype=float)
+            span = np.asarray(self.ca_x_scale['span'], dtype=float)
+            return torch.as_tensor((np.asarray(rows, dtype=float) - shift) / span,
+                                   dtype=torch.float32)
+
+        def ca_evaluate_full(self, rows):
+            """The current emulator's mean and variance at full model-unit input rows."""
+            return self.ca_predict(self.emulator, self.ca_scale_full(rows))
+
+        # ---------------------------------------------------------- simulations
+
+        def sample_tensor(self, n, x):
+            """Which NROY candidates to simulate, and at which BCs: the allocation hook.
+
+            autoemulate asks for theta rows; the full rows (with the BCs to simulate them at)
+            are kept for :meth:`simulate`, which runs them.
+            """
+            from libcuflynx.emulators.history_matching_hooks import (as_rows,
+                                                                     default_allocation)
+            theta = self.ca_theta_model(x)
+            hook = self.ca_hooks.get('allocation')
+            rows = (as_rows(self.ca_context, hook(self.ca_context, theta, int(n)))
+                    if hook is not None else
+                    default_allocation(self.ca_context, theta, int(n), self.ca_rng))
+            self.ca_pending_rows = rows
+            return self.ca_scale_full(rows)[:, :self.ca_n_theta]
+
         def simulate(self, x):
-            """autoemulate's simulate, holding ``validation_fraction`` of each wave out.
+            """autoemulate's simulate, on full rows, holding ``validation_fraction`` out.
 
             The held-out runs are never added to the training data, so they can score the
             refitted emulator honestly; they are real simulations at NROY points, which is
             exactly the region the refit is meant to improve.
             """
+            rows = self.ca_pending_rows
+            self.ca_pending_rows = None
+            if rows is None or len(rows) != len(x):
+                rows = self.ca_context.full_inputs(self.ca_theta_model(x))
+            x = self.ca_scale_full(rows)
             out_of_bounds_before = getattr(self.simulator, 'n_out_of_feature_bounds', 0)
             y, x_ok = self.simulator.forward_batch(x)
             y, x_ok = y.to(self.device), x_ok.to(self.device)
@@ -307,7 +383,15 @@ def _workflow_class():
                 - self.ca_pending_counts['n_out_of_feature_bounds'])
             self.train_y = torch.cat([self.train_y, y[keep]], dim=0)
             self.train_x = torch.cat([self.train_x, x_ok[keep]], dim=0)
+            self.ca_last_fit_x = x_ok[keep]
             return x_ok[keep], y[keep]
+
+        def refit_emulator(self, x, y):
+            """Refit on full rows. autoemulate slices the training inputs to the theta columns
+            it knows about; with BC inputs the emulator needs every column back."""
+            if x.shape[1] != self.train_x.shape[1]:
+                x = self.train_x if len(x) == len(self.train_x) else self.ca_last_fit_x
+            super().refit_emulator(x, y)
 
         def run(self, *args, **kwargs):
             """One wave, then the diagnostics: both emulators on the held-out runs, and the
@@ -360,9 +444,8 @@ def _workflow_class():
             standard definition of the NROY region after k waves.
             """
             reference = self.ca_reference_x
-            mean, var = self.ca_predict(self.emulator, reference)
-            impl = implausibility_matrix(self.ca_specs, mean, var)
-            mask = self._create_nroy_mask(torch.as_tensor(impl)).cpu().numpy()
+            impl = self.ca_candidate_implausibility(reference)
+            mask = self._create_nroy_mask(impl).cpu().numpy()
             self.ca_reference_cumulative = (mask if self.ca_reference_cumulative is None
                                             else self.ca_reference_cumulative & mask)
             theta = _unscale_scaled_x(self, reference)
@@ -381,10 +464,14 @@ def _workflow_class():
 
 
 def _unscale_scaled_x(workflow, x_scaled):
-    x = x_scaled.detach().cpu().numpy() if hasattr(x_scaled, 'detach') else x_scaled
+    """Scaled inputs to model units. Theta columns come first, so a theta-only array uses the
+    first columns of the scaling and a full (theta + BC) array uses all of it."""
+    x = np.asarray(x_scaled.detach().cpu().numpy() if hasattr(x_scaled, 'detach')
+                   else x_scaled, dtype=float)
+    width = x.shape[-1]
     scale = workflow.ca_x_scale
-    return (np.asarray(x, dtype=float) * np.asarray(scale['span'], dtype=float)
-            + np.asarray(scale['shift'], dtype=float))
+    return (x * np.asarray(scale['span'], dtype=float)[:width]
+            + np.asarray(scale['shift'], dtype=float)[:width])
 
 
 def _report(model, x_scaled, y_scaled, x_scale, y_scale):
@@ -450,9 +537,13 @@ def make_simulator(trainer, bundle, comm=None, feature_bounds=None):
     Simulator = _simulator_base()
     x_shift, x_span = (np.asarray(bundle.meta['x_scale'][k], dtype=float)
                        for k in ('shift', 'span'))
-    mins = bundle.scale_x(trainer.pid.param_id_info['param_mins'])
-    maxs = bundle.scale_x(trainer.pid.param_id_info['param_maxs'])
-    labels = [str(label) for label in bundle.meta['param_entry_labels']]
+    theta_mins = np.asarray(trainer.pid.param_id_info['param_mins'], dtype=float)
+    theta_maxs = np.asarray(trainer.pid.param_id_info['param_maxs'], dtype=float)
+    n_theta = len(theta_mins)
+    # The candidate box is theta's; simulations take full rows (theta then BCs).
+    mins = (theta_mins - x_shift[:n_theta]) / x_span[:n_theta]
+    maxs = (theta_maxs - x_shift[:n_theta]) / x_span[:n_theta]
+    labels = [str(label) for label in bundle.meta['param_entry_labels']][:n_theta]
 
     class CASimulator(Simulator):
         """Truth-model features at scaled theta. Batches run across every MPI rank."""
@@ -462,7 +553,9 @@ def make_simulator(trainer, bundle, comm=None, feature_bounds=None):
             return y if len(y) else None
 
         def forward_batch(self, x, allow_failures=True):
-            theta = np.asarray(x.detach().cpu().numpy(), dtype=float) * x_span + x_shift
+            width = x.shape[1]
+            theta = (np.asarray(x.detach().cpu().numpy(), dtype=float) * x_span[:width]
+                     + x_shift[:width])
             if comm is not None:
                 comm.bcast(theta, root=0)
             theta_ok, features = trainer.evaluate(theta)
@@ -475,7 +568,8 @@ def make_simulator(trainer, bundle, comm=None, feature_bounds=None):
             if features is None or len(features) == 0:
                 return (torch.empty((0, self.out_dim)), torch.empty((0, self.in_dim)))
             y = torch.as_tensor(bundle.scale_y(features), dtype=torch.float32)
-            x_ok = torch.as_tensor(bundle.scale_x(theta_ok), dtype=torch.float32)
+            x_ok = torch.as_tensor((np.asarray(theta_ok, dtype=float) - x_shift[:width])
+                                   / x_span[:width], dtype=torch.float32)
             return y, x_ok
 
     simulator = CASimulator(
@@ -500,20 +594,14 @@ def load_bundle_for(trainer, min_r2=None):
     """The trained emulator this run matches against, refused if it no longer fits the run."""
     directory = trainer.output_directory()
     bundle = EmulatorBundle.load(directory)
-    if getattr(bundle, 'bc_inputs', None):
-        # Checked first: the parameter check below would otherwise refuse it as trained for
-        # different parameters, which is true but does not say why.
-        raise ValueError(
-            f'history matching does not support an emulator with boundary-condition inputs yet '
-            f'(emulated_params_to_change: {[item.get("label") for item in bundle.bc_inputs]}). '
-            f'History matching rules out regions of the params_for_id parameters, and whether '
-            f'the BCs should then be held at the obs_data values or explored as extra inputs is '
-            f'not decided. Train an emulator without emulated_params_to_change for history '
-            f'matching.')
+    # The emulator's own BC inputs: their values in this run's obs_data are inputs, not part of
+    # what the emulator was trained at, so the fingerprint masks them the way training did.
+    bc_inputs = getattr(bundle, 'bc_inputs', None) or []
     bundle.check_matches(
         fingerprint(trainer.pid.param_id_info, trainer.pid.obs_info,
-                    trainer.pid.protocol_info, trainer.pid.model_path),
-        param_entry_labels=[str(label) for label in _param_labels(trainer.pid)],
+                    trainer.pid.protocol_info, trainer.pid.model_path, bc_inputs=bc_inputs),
+        param_entry_labels=([str(label) for label in _param_labels(trainer.pid)]
+                            + [item['label'] for item in bc_inputs]),
         feature_labels=trainer.feature_labels)
     bundle.check_quality(min_r2)
     if not getattr(bundle.model, 'supports_uq', False) \
@@ -557,6 +645,11 @@ def run_history_matching(trainer, bundle, settings, comm=None):
                 seed_x, seed_y = seed_x[keep], seed_y[keep]
             train_x = torch.as_tensor(bundle.scale_x(seed_x), dtype=torch.float32)
             train_y = torch.as_tensor(bundle.scale_y(seed_y), dtype=torch.float32)
+        else:
+            # Full width (theta and BCs): autoemulate would size it from the theta-only box.
+            n_inputs = len(bundle.meta['param_entry_labels'])
+            train_x = torch.empty((0, n_inputs), dtype=torch.float32)
+            train_y = torch.empty((0, len(bundle.feature_labels)), dtype=torch.float32)
         workflow = _workflow_class()(
             simulator=simulator,
             observations=observations,
@@ -580,6 +673,20 @@ def run_history_matching(trainer, bundle, settings, comm=None):
                              f'{workflow.ca_validation_fraction}; it must be in [0, 1).')
         workflow.ca_rng = np.random.default_rng(int(settings.get('random_seed', 0)))
         workflow.ca_validation, workflow.ca_wave_scores = [], []
+        # Theta comes first in every input row; any BC inputs follow it, read from this run's
+        # own obs_data unless a hook simulates at others.
+        workflow.ca_n_theta = len(trainer.pid.param_id_info['param_mins'])
+        workflow.ca_pending_rows, workflow.ca_last_fit_x = None, None
+        workflow.ca_hooks = _load_and_check_hooks(settings)
+        from libcuflynx.emulators.history_matching_hooks import HookContext
+        workflow.ca_context = HookContext(workflow, trainer, bundle, settings, specs,
+                                          _run_bc_values(trainer, bundle))
+        if workflow.ca_hooks.get('implausibility'):
+            # The hook returns one implausibility per candidate; the mask then reads that one
+            # column (the user's rank is still on ctx.rank for the hook to use).
+            workflow.rank = 1
+        if workflow.ca_hooks.get('setup'):
+            workflow.ca_context.state = workflow.ca_hooks['setup'](workflow.ca_context)
         # Diagnostics across waves (history_matching_diagnostics): per-wave counts and
         # held-out predictions, and a fixed reference sample over the original box scored
         # with each wave's emulator -- wave 0 being the emulator the run started from.
@@ -627,6 +734,25 @@ def run_history_matching(trainer, bundle, settings, comm=None):
     return workflow
 
 
+def _load_and_check_hooks(settings):
+    """The user's hooks from ``hooks_external_path``, announced so a run says what judged it."""
+    from libcuflynx.emulators.history_matching_hooks import load_hooks
+    hooks = load_hooks(settings.get('hooks_external_path'))
+    if hooks:
+        print(f'[history matching] user hooks from {settings["hooks_external_path"]}: '
+              + ', '.join(f'{kind}={func.__name__}' for kind, func in sorted(hooks.items())))
+    return hooks
+
+
+def _run_bc_values(trainer, bundle):
+    """The run's own values of the emulator's BC inputs (empty without BC inputs)."""
+    inputs = getattr(bundle, 'bc_inputs', None) or []
+    if not inputs:
+        return np.zeros(0)
+    from libcuflynx.emulators.bc_inputs import bc_values
+    return bc_values(trainer.pid.protocol_info, inputs)
+
+
 def wave_summary(workflow):
     """Per wave: candidates scored, how many were NROY, and the NROY fraction."""
     rows = []
@@ -640,17 +766,32 @@ def wave_summary(workflow):
 def nroy_theta(workflow, bundle, wave=-1):
     """The NROY candidates of one wave (default the last), in model units."""
     if not workflow.wave_results:
-        return np.empty((0, len(bundle.meta['param_entry_labels'])))
+        return np.empty((0, _n_theta(workflow, bundle)))
     test_x, impl = workflow.wave_results[wave]
     nroy = workflow.get_nroy(impl, test_x)
     return _unscale_x(bundle, nroy)
 
 
 def _unscale_x(bundle, x_scaled):
+    """Scaled inputs to model units, theta-only or full (theta columns come first)."""
     x = np.asarray(x_scaled.detach().cpu().numpy() if hasattr(x_scaled, 'detach')
                    else x_scaled, dtype=float)
-    return (x * np.asarray(bundle.meta['x_scale']['span'], dtype=float)
-            + np.asarray(bundle.meta['x_scale']['shift'], dtype=float))
+    width = x.shape[-1]
+    return (x * np.asarray(bundle.meta['x_scale']['span'], dtype=float)[:width]
+            + np.asarray(bundle.meta['x_scale']['shift'], dtype=float)[:width])
+
+
+def _n_theta(workflow, bundle):
+    """How many of the emulator's inputs are theta (the rest are BC inputs)."""
+    n = getattr(workflow, 'ca_n_theta', None)
+    if n is None:
+        n = len(bundle.meta['param_entry_labels']) - len(getattr(bundle, 'bc_inputs', []) or [])
+    return int(n)
+
+
+def _theta_labels(workflow, bundle):
+    return [str(label) for label in bundle.meta['param_entry_labels']][
+        :_n_theta(workflow, bundle)]
 
 
 def _plot_label(label):
@@ -671,7 +812,7 @@ def _plotting_view(workflow, bundle, trainer):
 
     import torch
 
-    labels = [_plot_label(label) for label in bundle.meta['param_entry_labels']]
+    labels = [_plot_label(label) for label in _theta_labels(workflow, bundle)]
     mins = np.asarray(trainer.pid.param_id_info['param_mins'], dtype=float)
     maxs = np.asarray(trainer.pid.param_id_info['param_maxs'], dtype=float)
     view = copy.copy(workflow)
@@ -939,10 +1080,35 @@ def save_refitted_emulator(workflow, bundle, trainer, nroy_mins, nroy_maxs, dire
               'on; its feature_r2 is NaN, so min_r2 will refuse it. Set validation_fraction '
               'above 0 to validate it.')
 
+    # Theta's box is the NROY box; BC inputs keep the full range they were trained over.
+    n_theta = _n_theta(workflow, bundle)
+    box_mins = list(nroy_mins) + [float(v) for v in bundle.param_mins[n_theta:]]
+    box_maxs = list(nroy_maxs) + [float(v) for v in bundle.param_maxs[n_theta:]]
+    bc_inputs = getattr(bundle, 'bc_inputs', None) or []
+    domain = None
+    if getattr(workflow, 'ca_hooks', {}).get('implausibility'):
+        # The region was judged by the user's rule, which cannot be re-run when the emulator
+        # is used later; carrying a different (standard) region would misdescribe it.
+        print('[history matching] the run was judged by a user implausibility hook, so the '
+              'refitted emulator carries no NROY region (validity_domain): its use is limited '
+              'to its box only.')
+    else:
+        domain = {
+            'kind': 'nroy',
+            'threshold': float(workflow.threshold),
+            'rank': int(workflow.rank),
+            'specs': _jsonable_specs(workflow.ca_specs),
+            'note': ('Valid where the emulator\'s own implausibility is within threshold at '
+                     'this rank, inside param_mins/param_maxs (the NROY box).')}
+        if bc_inputs:
+            # The region was found at this run's BCs, and is defined there.
+            domain['bc_values'] = [float(v) for v in workflow.ca_context.bc_values]
+            domain['note'] += ' Judged at the BC values in bc_values.'
+
     meta = copy.deepcopy(bundle.meta)
     meta.update({
-        'param_mins': [float(v) for v in nroy_mins],
-        'param_maxs': [float(v) for v in nroy_maxs],
+        'param_mins': [float(v) for v in box_mins],
+        'param_maxs': [float(v) for v in box_maxs],
         'feature_r2': [float(v) for v in validation['r2']],
         'feature_rmse': [float(v) for v in validation['rmse']],
         'feature_mae': [float(v) for v in validation['mae']],
@@ -950,17 +1116,11 @@ def save_refitted_emulator(workflow, bundle, trainer, nroy_mins, nroy_maxs, dire
         'feature_max_abs_error': [float(v) for v in validation['max_abs_error']],
         'feature_nrmse': [float(v) for v in validation['nrmse']],
         'fingerprint': fingerprint(info, trainer.pid.obs_info, trainer.pid.protocol_info,
-                                   trainer.pid.model_path),
+                                   trainer.pid.model_path, bc_inputs=bc_inputs),
         # Where this emulator may be used: it was refitted around the NROY samples, so a
         # calibration on it must stay inside the NROY region (see
         # EmulatorBundle.evaluate_in_domain and emulator_settings.validity_domain).
-        'validity_domain': {
-            'kind': 'nroy',
-            'threshold': float(workflow.threshold),
-            'rank': int(workflow.rank),
-            'specs': _jsonable_specs(workflow.ca_specs),
-            'note': ('Valid where the emulator\'s own implausibility is within threshold at '
-                     'this rank, inside param_mins/param_maxs (the NROY box).')},
+        'validity_domain': domain,
         'design': {'source': 'history_matching',
                    'refitted_from': trainer.output_directory(),
                    'num_waves': len(workflow.wave_results),
@@ -1001,7 +1161,9 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
     import pandas as pd
 
     os.makedirs(output_dir, exist_ok=True)
-    labels = [str(label) for label in bundle.meta['param_entry_labels']]
+    # Candidates and the NROY set are theta; simulations are full rows (theta then BCs).
+    labels = _theta_labels(workflow, bundle)
+    input_labels = [str(label) for label in bundle.meta['param_entry_labels']]
     mins = np.asarray(trainer.pid.param_id_info['param_mins'], dtype=float)
     maxs = np.asarray(trainer.pid.param_id_info['param_maxs'], dtype=float)
 
@@ -1016,7 +1178,7 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
 
     held = getattr(workflow, 'ca_validation', None) or []
     held_x = (np.vstack([_unscale_x(bundle, pair[0]) for pair in held]) if held
-              else np.empty((0, len(labels))))
+              else np.empty((0, len(input_labels))))
     held_y = (np.vstack([bundle.unscale_y(pair[1].detach().cpu().numpy()) for pair in held])
               if held else np.empty((0, len(bundle.feature_labels))))
     # theta/features are what the emulator was fitted on; the validation_* runs were held out.
@@ -1024,7 +1186,7 @@ def save_results(workflow, bundle, trainer, settings, output_dir, params_for_id_
              theta=_unscale_x(bundle, workflow.train_x),
              features=bundle.unscale_y(workflow.train_y.detach().cpu().numpy()),
              validation_theta=held_x, validation_features=held_y,
-             param_labels=np.array(labels), feature_labels=np.array(bundle.feature_labels))
+             param_labels=np.array(input_labels), feature_labels=np.array(bundle.feature_labels))
 
     nroy = nroy_theta(workflow, bundle)
     pd.DataFrame(nroy, columns=labels).to_csv(

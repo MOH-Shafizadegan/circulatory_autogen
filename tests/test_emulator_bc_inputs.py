@@ -226,10 +226,11 @@ def test_an_emulated_bc_that_cannot_be_an_input_is_refused_by_name(emulated, mes
 
 @pytest.mark.unit
 def test_a_bc_that_differs_between_experiments_is_refused():
-    """One shared input cannot hold two values; per-experiment BCs are not supported yet."""
+    """One shared input cannot hold two values: without "at" it is refused, and the message
+    says how to split it into per-experiment inputs."""
     protocol = _protocol()
     protocol['params_to_change']['comp/r'] = [[1.0], [2.0]]
-    with pytest.raises(BCInputError, match='different values across experiments'):
+    with pytest.raises(BCInputError, match='different values across experiments(.|\n)*"at"'):
         resolve_bc_inputs(protocol, {'comp/r': {'range': [0.5, 2.5]}})
 
 
@@ -676,3 +677,183 @@ def test_terminal_resistance_as_an_input_on_the_3compartment_model(
     labels = [label.split('/')[-1] for label in with_bc.feature_labels]
     _parity_plot(result, os.path.join(root, 'bc_input_parity_3compartment.png'),
                  feature_names=labels, bc_text=r'$R_{T}$ = 1.3 x nominal')
+
+
+# =========================================================================== per-experiment inputs
+
+def _two_sub_protocol():
+    """Two experiments of two sub-experiments. T is spontaneous except experiment 1's second
+    sub-experiment, which is paced; the pulse shape drives both experiments."""
+    return {
+        'pre_times': [0.0, 0.0],
+        'sim_times': [[1.0, 1.0], [1.0, 1.0]],
+        'params_to_change': {
+            'lung/T': [[4.4, 4.4], [4.4, 3.3]],
+            'comp/stim': [['pulse', 'pulse'], ['pulse', 'pulse']],
+        },
+        'protocol_shapes': {
+            'pulse': {'type': 'pacing',
+                      'events': [{'level': 2.0, 'start': 0.1, 'length': 0.2, 'period': 1.0}]},
+        },
+    }
+
+
+SPLIT_T = {'T_spont': {'key': 'lung/T', 'at': [[0], [1, 0]], 'range': [3.0, 6.0]},
+           'T_paced': {'key': 'lung/T', 'at': [[1, 1]], 'range': [2.0, 4.0]}}
+
+
+@pytest.mark.unit
+def test_one_bc_split_into_per_experiment_inputs():
+    protocol = _two_sub_protocol()
+    inputs = resolve_bc_inputs(protocol, SPLIT_T)
+    assert [i['label'] for i in inputs] == ['T_spont', 'T_paced']
+    assert inputs[0]['at'] == [[0, 0], [0, 1], [1, 0]]      # [0] expands to its sub-experiments
+    assert bc_values(protocol, inputs) == pytest.approx([4.4, 3.3])
+
+    apply_bc_values(protocol, inputs, [5.0, 2.5])
+    assert protocol['params_to_change']['lung/T'] == [[5.0, 5.0], [5.0, 2.5]]
+    assert bc_values(protocol, inputs) == pytest.approx([5.0, 2.5])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('emulated, message', [
+    ({'T': {'key': 'lung/T', 'at': [[2, 0]], 'range': [3, 6]}}, 'does not appear'),
+    ({'T': {'key': 'lung/T', 'at': [[1]], 'range': [3, 6]}}, 'different values at the positions'),
+    ({'a': {'key': 'lung/T', 'at': [[0]], 'range': [3, 6]},
+      'b': {'key': 'lung/T', 'at': [[0, 1]], 'range': [3, 6]}}, 'same position'),
+    ({'a': {'key': 'lung/T', 'range': [3, 6]},
+      'b': {'key': 'lung/T', 'at': [[1, 1]], 'range': [2, 4]}}, 'same position'),
+    ({'T': {'key': 'lung/T', 'at': [['x']], 'range': [3, 6]}}, 'not an'),
+    ({'T': {'key': 'lung/T', 'at': [[1, 1]], 'range': [2, 4], 'when': 1}}, 'unknown setting'),
+])
+def test_per_experiment_inputs_are_checked(emulated, message):
+    with pytest.raises(BCInputError, match=message):
+        resolve_bc_inputs(_two_sub_protocol(), emulated)
+
+
+@pytest.mark.unit
+def test_a_shape_field_per_experiment_gets_its_own_copy_of_the_shape():
+    """Varying the pulse's start in experiment 1 must leave experiment 0 on the original pulse,
+    because both reference the same shape by name."""
+    from libcuflynx.utilities.protocol_shapes import materialise_shapes
+
+    protocol = _two_sub_protocol()
+    materialise_shapes(protocol)
+    emulated = {'start_1': {'key': 'pulse.events[0].start', 'at': [[1]], 'range': [0.05, 0.5]},
+                'level_1': {'key': 'pulse.events[0].level', 'at': [[1]], 'range': [1.0, 4.0]}}
+    inputs = resolve_bc_inputs(protocol, emulated)
+    assert inputs[0]['clone'] == inputs[1]['clone'] == 'pulse@1.0+1.1'   # one shared copy
+    assert bc_values(protocol, inputs) == pytest.approx([0.1, 2.0])
+
+    apply_bc_values(protocol, inputs, [0.4, 3.0])
+    ptc, shapes = protocol['params_to_change'], protocol['protocol_shapes']
+    assert ptc['comp/stim'] == [['pulse', 'pulse'], ['pulse@1.0+1.1', 'pulse@1.0+1.1']]
+    assert shapes['pulse']['events'][0] == {'level': 2.0, 'start': 0.1, 'length': 0.2,
+                                            'period': 1.0}             # experiment 0 untouched
+    assert shapes['pulse@1.0+1.1']['events'][0]['start'] == 0.4
+    assert shapes['pulse@1.0+1.1']['events'][0]['level'] == 3.0
+    trace = protocol['protocol_traces']['pulse@1.0+1.1']
+    assert max(trace['values']) == pytest.approx(3.0)                   # re-expanded
+    assert bc_values(protocol, inputs) == pytest.approx([0.4, 3.0])     # reads the copy back
+    # A second write reuses the copy rather than copying again.
+    apply_bc_values(protocol, inputs, [0.2, 1.5])
+    assert sorted(shapes) == ['pulse', 'pulse@1.0+1.1']
+    assert shapes['pulse@1.0+1.1']['events'][0]['start'] == 0.2
+
+
+@pytest.mark.unit
+def test_preserved_protocol_removes_the_shape_copies():
+    protocol = _two_sub_protocol()
+    inputs = resolve_bc_inputs(protocol, {'s': {'key': 'pulse.events[0].start', 'at': [[1]],
+                                                'range': [0.05, 0.5]}})
+    with preserved_protocol(protocol):
+        apply_bc_values(protocol, inputs, [0.3])
+        assert 'pulse@1.0+1.1' in protocol['protocol_shapes']
+    assert sorted(protocol['protocol_shapes']) == ['pulse']
+    assert protocol['params_to_change']['comp/stim'] == [['pulse', 'pulse'], ['pulse', 'pulse']]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('emulated, message', [
+    ({'a': {'key': 'pulse.events[0].start', 'at': [[1]], 'range': [0, 1]},
+      'b': {'key': 'pulse.events[0].level', 'at': [[1, 1]], 'range': [1, 3]}},
+     'overlapping but different'),
+    ({'a': {'key': 'pulse.events[0].start', 'range': [0, 1]},
+      'b': {'key': 'pulse.events[0].level', 'at': [[1]], 'range': [1, 3]}}, 'or neither'),
+    ({'a': {'key': 'pulse.events[0].start', 'at': [[1]], 'range': [0, 1]},
+      'b': {'key': 'pulse.events[0].start', 'at': [[1]], 'range': [0, 1]}},
+     'same shape field at the same positions'),
+])
+def test_conflicting_shape_inputs_are_refused(emulated, message):
+    with pytest.raises(BCInputError, match=message):
+        resolve_bc_inputs(_two_sub_protocol(), emulated)
+
+
+@pytest.mark.unit
+def test_per_experiment_fingerprint_masks_only_the_positions_an_input_owns():
+    param_id_info, obs_info = _infos()
+    inputs = resolve_bc_inputs(_two_sub_protocol(), dict(
+        SPLIT_T, s1={'key': 'pulse.events[0].start', 'at': [[1]], 'range': [0.05, 0.5]}))
+    base = fingerprint(param_id_info, obs_info, _two_sub_protocol(), bc_inputs=inputs)
+
+    # Owned positions may take any value: still the same emulator.
+    revalued = _two_sub_protocol()
+    apply_bc_values(revalued, inputs, [5.5, 2.2, 0.3])
+    plain = _two_sub_protocol()
+    plain['params_to_change']['lung/T'] = [[5.5, 5.5], [5.5, 2.2]]
+    assert fingerprint(param_id_info, obs_info, plain, bc_inputs=inputs) == base
+
+    # The shape at a position no input owns (experiment 0) is still trained-at: stale.
+    moved = _two_sub_protocol()
+    moved['protocol_shapes']['pulse']['events'][0]['start'] = 0.3
+    assert fingerprint(param_id_info, obs_info, moved, bc_inputs=inputs) != base
+
+
+@pytest.mark.unit
+def test_inputs_without_key_or_at_keep_their_old_fingerprint_entries():
+    """An emulator trained before per-experiment inputs must not turn stale."""
+    from libcuflynx.emulators.bc_inputs import fingerprint_entries
+    inputs = resolve_bc_inputs(_protocol(), {'comp/r': {'range': [0.5, 1.5]}})
+    assert fingerprint_entries(inputs) == [{'label': 'comp/r', 'kind': 'value', 'min': 0.5,
+                                            'max': 1.5}]
+
+
+# =========================================================================== hook context
+
+@pytest.mark.unit
+def test_hook_context_reads_another_subjects_obs_data(base_user_inputs, tmp_path):
+    """A population hook reads each subject's obs_data through ctx.observations: the same
+    parser, refused if the features differ or a BC lies outside the trained range."""
+    from libcuflynx.emulators.history_matching_hooks import HookContext
+
+    config = _bc_config(base_user_inputs, tmp_path)
+    bundle = _write_bc_bundle(config)
+    obs_info, protocol_info, param_id_info = _parse_infos(config, str(tmp_path / '_p'))
+    pid = SimpleNamespace(param_id_info=param_id_info, obs_info=obs_info,
+                          protocol_info=protocol_info, pre_time=config['pre_time'],
+                          sim_time=config['sim_time'], dt=config['dt'], model_type='cellml',
+                          solver_info=config['solver_info'])
+    workflow = SimpleNamespace(ca_n_theta=len(param_id_info['param_mins']))
+    ctx = HookContext(workflow, SimpleNamespace(pid=pid), bundle, {'threshold': 3.0}, [],
+                      np.array([1.0]))
+    assert ctx.bc_labels == [BC_KEY] and len(ctx.theta_labels) == workflow.ca_n_theta
+
+    subject = ctx.observations(_obs_with_bc(tmp_path, 1.3, name='subject'))
+    assert subject.bc_values.tolist() == [1.3]
+    assert len(subject.specs) == len(bundle.feature_labels)
+    assert subject.judged.all() and np.all(np.isfinite(subject.values))
+
+    with pytest.raises(ValueError, match='outside the ranges'):
+        ctx.observations(_obs_with_bc(tmp_path, BC_RANGE[1] * 2, name='far'))
+
+    with open(os.path.join(TEST_INPUTS, 'Simple_ODE_BC_obs_data.json')) as file:
+        other = json.load(file)
+    other['data_items'] = other['data_items'][:1]
+    path = tmp_path / 'fewer_items.json'
+    path.write_text(json.dumps(other))
+    with pytest.raises(ValueError, match="does not describe the emulator's features"):
+        ctx.observations(str(path))
+    # A subject that lacks a measurement is judged on the items it has, when asked to.
+    partial = ctx.observations(str(path), allow_missing=True)
+    assert [spec['kind'] for spec in partial.specs[1:]] == ['ignored'] * (len(partial.specs) - 1)
+    assert partial.judged.tolist() == [True] + [False] * (len(partial.specs) - 1)

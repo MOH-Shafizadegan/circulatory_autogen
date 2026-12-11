@@ -61,12 +61,16 @@ def check_best_point(engine, best_param_vals):
     bundle = helper.bundle
     domain = bundle.validity_domain
     threshold = float(domain['threshold'])
-    labels = [str(label) for label in bundle.param_entry_labels]
+    # Probe the calibrated parameters only; a BC emulator's BC inputs are the run's own BCs,
+    # appended for every question asked of the emulator.
     theta = np.asarray(best_param_vals, dtype=float).reshape(-1)
-    mins, maxs = bundle.param_mins, bundle.param_maxs
+    n_theta = len(theta)
+    labels = [str(label) for label in bundle.param_entry_labels][:n_theta]
+    mins, maxs = bundle.param_mins[:n_theta], bundle.param_maxs[:n_theta]
     width = maxs - mins
+    full = getattr(helper, '_full_input', lambda rows: rows)
 
-    _, deciding, _ = bundle.domain_implausibility(theta[None, :])
+    _, deciding, _ = bundle.domain_implausibility(full(theta[None, :]))
     deciding = float(deciding[0])
 
     box_edges = []
@@ -84,7 +88,8 @@ def check_best_point(engine, best_param_vals):
             step = theta.copy()
             step[i] += sign * PROBE_FRACTION * width[i]
             steps.append((i, sign, step))
-    in_box, probe_deciding, _ = bundle.domain_implausibility(np.array([s for _, _, s in steps]))
+    in_box, probe_deciding, _ = bundle.domain_implausibility(
+        full(np.array([s for _, _, s in steps])))
     for (i, sign, step), box_ok, value in zip(steps, in_box, probe_deciding):
         record = {'param': labels[i], 'direction': '+' if sign > 0 else '-',
                   'in_box': bool(box_ok),

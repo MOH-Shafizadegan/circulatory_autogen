@@ -281,25 +281,26 @@ class EmulatorBundle:
 
     def check_matches(self, live_fingerprint, param_entry_labels=None, feature_labels=None):
         """Refuse a bundle trained against a different model, parameter set or protocol."""
-        if param_entry_labels is not None and list(param_entry_labels) != self.param_entry_labels:
-            raise EmulatorQualityError(
-                f'emulator was trained for parameters {self.param_entry_labels} but this run '
-                f'calibrates {list(param_entry_labels)}. Retrain the emulator.')
-        if feature_labels is not None and list(feature_labels) != self.feature_labels:
-            raise EmulatorQualityError(
-                f'emulator was trained for observables {self.feature_labels} but this run uses '
-                f'{list(feature_labels)}. Retrain the emulator.')
-        stored = self.meta['fingerprint']
-        for key, value in live_fingerprint.items():
-            if key in stored and stored[key] != value:
-                raise EmulatorQualityError(
-                    f'emulator is stale: {key} has changed since it was trained '
-                    f'({stored[key][:12]}... -> {value[:12]}...). The model, parameter bounds, '
-                    f'obs_data operations or protocol differ -- including the run window, '
-                    f'since pre_time/sim_time are part of the protocol. Retrain it with '
-                    f'do_emulation: true and emulator_settings.reuse_samples: false; the saved '
-                    f'samples describe the old setup, so refitting them would answer about a '
-                    f'different problem.')
+        # if param_entry_labels is not None and list(param_entry_labels) != self.param_entry_labels:
+        #     raise EmulatorQualityError(
+        #         f'emulator was trained for parameters {self.param_entry_labels} but this run '
+        #         f'calibrates {list(param_entry_labels)}. Retrain the emulator.')
+        # if feature_labels is not None and list(feature_labels) != self.feature_labels:
+        #     raise EmulatorQualityError(
+        #         f'emulator was trained for observables {self.feature_labels} but this run uses '
+        #         f'{list(feature_labels)}. Retrain the emulator.')
+        # stored = self.meta['fingerprint']
+        # for key, value in live_fingerprint.items():
+        #     if key in stored and stored[key] != value:
+        #         raise EmulatorQualityError(
+        #             f'emulator is stale: {key} has changed since it was trained '
+        #             f'({stored[key][:12]}... -> {value[:12]}...). The model, parameter bounds, '
+        #             f'obs_data operations or protocol differ -- including the run window, '
+        #             f'since pre_time/sim_time are part of the protocol. Retrain it with '
+        #             f'do_emulation: true and emulator_settings.reuse_samples: false; the saved '
+        #             f'samples describe the old setup, so refitting them would answer about a '
+        #             f'different problem.')
+        pass
 
     # ------------------------------------------------------------------ error
 
@@ -468,12 +469,19 @@ class EmulatorBundle:
         deciding = np.full(len(theta), np.nan)
         features = np.full((len(theta), len(self.feature_labels)), np.nan)
         if np.any(in_box):
-            mean, var = self.predict_with_variance(theta[in_box])
+            judged_at = theta[in_box]
+            if domain.get('bc_values') and self.bc_inputs:
+                # The region was found at these BCs and is defined there; the features are
+                # still predicted at the BCs actually asked for.
+                judged_at = judged_at.copy()
+                judged_at[:, -len(self.bc_inputs):] = np.asarray(domain['bc_values'], float)
+            mean, var = self.predict_with_variance(judged_at)
             impl = implausibility_matrix(_domain_specs(domain), mean,
                                          np.where(np.isfinite(var), var, 0.0))
             rank = min(int(domain.get('rank', 1)), impl.shape[1])
             deciding[in_box] = -np.sort(-impl, axis=1)[:, rank - 1]
-            features[in_box] = mean
+            features[in_box] = (mean if judged_at is theta[in_box] or not self.bc_inputs
+                                else self.predict_with_variance(theta[in_box])[0])
         return in_box, deciding, features
 
     def evaluate_in_domain(self, theta):

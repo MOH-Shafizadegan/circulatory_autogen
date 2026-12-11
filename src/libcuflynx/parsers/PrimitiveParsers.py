@@ -2066,6 +2066,14 @@ ANALYSIS_OPTIONS = {
              'description': ('Size of the fixed sample, uniform over the original box, that '
                              'each wave\'s emulator scores to measure the NROY volume. The '
                              'smallest volume it can resolve is 1/n_reference_samples.')},
+            {'name': 'hooks_external_path', 'type': 'str', 'default': None, 'required': False,
+             'description': ('Optional Python file of user hooks that change what history '
+                             'matching judges and simulates, marked with @hm_setup, '
+                             '@hm_implausibility and @hm_allocation (from '
+                             'libcuflynx.emulators.history_matching_hooks): e.g. a population '
+                             'rule judging each candidate against several subjects measured '
+                             'at different boundary conditions. Without it, a candidate is '
+                             'judged against this run\'s obs_data at its own BCs.')},
             {'name': 'plot', 'type': 'bool', 'default': True, 'required': False,
              'description': ('Save autoemulate\'s plots: a pair plot of each wave\'s NROY '
                              'candidates, and each parameter\'s NROY distribution by wave.')},

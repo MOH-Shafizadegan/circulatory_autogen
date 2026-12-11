@@ -619,19 +619,208 @@ def test_jsonable_settings_keep_nested_values_and_drop_only_what_cannot_serialis
     json.dumps(out)
 
 
-@pytest.mark.unit
-def test_an_emulator_with_bc_inputs_is_refused_with_the_reason(tmp_path, monkeypatch):
-    """Until history matching decides what to do with emulated boundary conditions, a BC
-    emulator is refused by name -- not as "trained for different parameters"."""
-    from libcuflynx.emulators import history_matching
+# ---------------------------------------------------------------------- BC inputs and hooks
 
-    meta = {'param_entry_labels': ['p', 'heart/u_ext'], 'param_mins': [0.0, 0.5],
-            'param_maxs': [1.0, 1.5], 'feature_labels': ['f'], 'feature_r2': [1.0],
-            'x_scale': {'shift': [0.0, 0.5], 'span': [1.0, 1.0]},
-            'y_scale': {'shift': [0.0], 'span': [1.0]}, 'fingerprint': 'stub',
-            'bc_inputs': [{'label': 'heart/u_ext', 'range': [0.5, 1.5]}]}
-    bundle = EmulatorBundle(None, meta)
-    monkeypatch.setattr(history_matching.EmulatorBundle, 'load',
-                        classmethod(lambda cls, directory: bundle))
-    with pytest.raises(ValueError, match='boundary-condition inputs'):
-        history_matching.load_bundle_for(_StubTrainer(str(tmp_path)))
+U_RANGE = (0.5, 1.5)
+TRUTH_B = np.array([3.0e-9, 3.0e7])          # a second subject, measured at u = 1.4
+
+
+def _bc_features(rows):
+    """theta (C, R) plus one BC input u: a = C*1e9*u, product = a * R*1e-8."""
+    a = rows[:, 0] * 1e9 * rows[:, 2]
+    return np.column_stack([a, a * rows[:, 1] * 1e-8])
+
+
+BC_INPUT = {'label': 'comp/u', 'key': 'comp/u', 'kind': 'value', 'shape': None, 'event': None,
+            'field': None, 'min': U_RANGE[0], 'max': U_RANGE[1], 'at': None, 'refs': None,
+            'clone': None}
+
+
+class _BCStubTrainer(_StubTrainer):
+    """A trainer whose emulator takes (C, R, u); the run's own obs_data is at u = ``u_run``."""
+
+    def __init__(self, output_dir, u_run=1.0, truth=TRUTH):
+        super().__init__(output_dir)
+        y_true = _bc_features(np.array([[*truth, u_run]]))[0]
+        self.pid.obs_info = _obs_info(y_true, [0.1, 0.1], [1, 1])
+        self.pid.protocol_info = {'params_to_change': {'comp/u': [[u_run]]}}
+        self.rows = []
+
+    def evaluate(self, theta):
+        rows = np.asarray(theta, dtype=float)
+        assert rows.shape[1] == 3, 'history matching must simulate full (theta, u) rows'
+        self.rows.append(rows)
+        self.n_evaluated += len(rows)
+        return rows, _bc_features(rows)
+
+
+def _bc_bundle(n=150):
+    import torch
+    from libcuflynx.emulators.emulator_trainer import _load_autoemulate
+
+    rng = np.random.default_rng(0)
+    lo = np.r_[MINS, U_RANGE[0]]
+    hi = np.r_[MAXS, U_RANGE[1]]
+    x = lo + rng.random((n, 3)) * (hi - lo)
+    y = _bc_features(x)
+    meta = {'param_entry_labels': ['aortic_root/C', 'aortic_root/R', 'comp/u'],
+            'param_mins': lo.tolist(), 'param_maxs': hi.tolist(),
+            'param_names': [['C'], ['R']], 'feature_labels': ['a', 'product'],
+            'feature_r2': [1.0, 1.0], 'x_scale': EmulatorBundle.make_scale(x),
+            'y_scale': EmulatorBundle.make_scale(y), 'model_name': 'GaussianProcessRBF',
+            'fingerprint': 'stub', 'bc_inputs': [dict(BC_INPUT)]}
+    bundle = EmulatorBundle(None, meta, x_train=x, y_train=y)
+    emulation = _load_autoemulate()(
+        torch.as_tensor(bundle.scale_x(x), dtype=torch.float32),
+        torch.as_tensor(bundle.scale_y(y), dtype=torch.float32),
+        models=['GaussianProcessRBF'], n_iter=3, n_splits=2, random_seed=0)
+    bundle.model = emulation.best_result().model
+    return bundle
+
+
+@pytest.mark.integration
+def test_history_matching_a_bc_emulator_holds_the_run_bc_fixed(tmp_path):
+    """Without hooks, a BC emulator is judged and simulated at the run's own BCs, and the
+    refitted emulator's region records them."""
+    pytest.importorskip('autoemulate')
+    from libcuflynx.emulators.history_matching import (nroy_theta, run_history_matching,
+                                                       save_results)
+
+    trainer = _BCStubTrainer(str(tmp_path))
+    bundle = _bc_bundle()
+    settings = {'n_waves': 2, 'n_simulations': 15, 'n_test_samples': 2000,
+                'frac_nroy_stop': 0.99, 'n_reference_samples': 2000, 'plot': False}
+    workflow = run_history_matching(trainer, bundle, settings, comm=None)
+
+    assert trainer.rows, 'no simulation ran'
+    assert np.allclose(np.vstack(trainer.rows)[:, 2], 1.0)    # every run at the run's u
+    nroy = nroy_theta(workflow, bundle)
+    assert nroy.shape[1] == 2                                  # candidates are theta only
+    lo, hi = nroy.min(axis=0), nroy.max(axis=0)
+    assert np.all(lo <= TRUTH) and np.all(TRUTH <= hi), (lo, hi)
+
+    out = tmp_path / 'hm'
+    summary = save_results(workflow, bundle, trainer, settings, str(out))
+    refitted = EmulatorBundle.load(summary['refitted_emulator_dir'])
+    assert refitted.validity_domain['bc_values'] == [1.0]
+    assert refitted.param_mins[2:] .tolist() == [U_RANGE[0]]   # the BC keeps its trained range
+    assert np.allclose(refitted.param_mins[:2], lo) and np.allclose(refitted.param_maxs[:2], hi)
+    valid, _ = refitted.evaluate_in_domain(np.array([[*TRUTH, 1.0], [*TRUTH, 0.7]]))
+    # Judged at the BC the region was found at, whatever u the point carries.
+    assert valid.tolist() == [True, True]
+    with np.load(out / 'simulations.npz') as sims:
+        assert list(sims['param_labels']) == ['aortic_root/C', 'aortic_root/R', 'comp/u']
+
+
+HOOKS_FILE = """
+import numpy as np
+from libcuflynx.emulators.history_matching_hooks import (SubjectObservations, hm_allocation,
+                                                         hm_implausibility, hm_setup)
+
+SUBJECTS = {subjects!r}      # [(u, [value_a, value_product]), ...] -- one per subject
+
+
+@hm_setup
+def load_subjects(ctx):
+    out = []
+    for u, values in SUBJECTS:
+        specs = [{{'kind': 'gaussian', 'mean': v, 'var': 0.1 ** 2}} for v in values]
+        out.append(SubjectObservations(f'subject_u{{u}}', specs, [u], None))
+    return out
+
+
+@hm_implausibility
+def union(ctx, theta):
+    per_subject = np.array([ctx.default_implausibility(theta, s.bc_values, s.specs)
+                            for s in ctx.state])
+    return per_subject.min(axis=0), {{'owner': per_subject.argmin(axis=0)}}
+
+
+@hm_allocation
+def at_owner(ctx, theta_nroy, n):
+    _, info = ctx.implausibility(theta_nroy)
+    picks = np.random.default_rng(0).permutation(len(theta_nroy))[:n]
+    bcs = np.array([ctx.state[o].bc_values for o in info['owner'][picks]])
+    return theta_nroy[picks], bcs
+"""
+
+
+@pytest.mark.integration
+def test_population_hooks_judge_against_every_subject_and_simulate_at_owner_bcs(tmp_path):
+    """A user population rule -- min over subjects, each at its own BC -- run entirely from a
+    hooks file: the region covers both subjects, and runs happen at both BCs."""
+    pytest.importorskip('autoemulate')
+    from libcuflynx.emulators.history_matching import (nroy_theta, run_history_matching,
+                                                       save_results)
+
+    subjects = [(1.0, _bc_features(np.array([[*TRUTH, 1.0]]))[0].tolist()),
+                (1.4, _bc_features(np.array([[*TRUTH_B, 1.4]]))[0].tolist())]
+    hooks = tmp_path / 'population_hooks.py'
+    hooks.write_text(HOOKS_FILE.format(subjects=subjects))
+
+    trainer = _BCStubTrainer(str(tmp_path))
+    bundle = _bc_bundle()
+    settings = {'n_waves': 2, 'n_simulations': 20, 'n_test_samples': 3000,
+                'frac_nroy_stop': 0.99, 'n_reference_samples': 2000, 'rank': 1,
+                'hooks_external_path': str(hooks), 'plot': True}
+    workflow = run_history_matching(trainer, bundle, settings, comm=None)
+
+    simulated_u = set(np.round(np.vstack(trainer.rows)[:, 2], 6))
+    assert simulated_u == {1.0, 1.4}, simulated_u               # each subject's own BC
+    nroy = nroy_theta(workflow, bundle)
+    span = MAXS - MINS
+    for truth in (TRUTH, TRUTH_B):
+        nearest = np.min(np.max(np.abs(nroy - truth) / span, axis=1))
+        assert nearest < 0.05, (truth, nearest)                 # both subjects covered
+
+    out = tmp_path / 'hm'
+    summary = save_results(workflow, bundle, trainer, settings, str(out))
+    refitted = EmulatorBundle.load(summary['refitted_emulator_dir'])
+    assert refitted.validity_domain is None          # the user's rule cannot be re-run later
+    diagnostics = json.loads((out / 'diagnostics.json').read_text())
+    assert diagnostics['judged_by_hook'] is True
+    assert all('decisions_refitted' not in w for w in diagnostics['waves'])
+    assert diagnostics['driver_labels'] == ['implausibility (user hook)']
+    assert (out / 'hm_summary.png').is_file() and (out / 'hm_emulator_comparison.png').is_file()
+    assert not (out / 'diag_decisions.png').exists()
+
+
+@pytest.mark.unit
+def test_hooks_file_is_checked(tmp_path):
+    from libcuflynx.emulators.history_matching_hooks import load_hooks
+    assert load_hooks(None) == {}
+    with pytest.raises(FileNotFoundError):
+        load_hooks(str(tmp_path / 'missing.py'))
+    empty = tmp_path / 'empty.py'
+    empty.write_text('def implausibility(ctx, theta):\n    return theta[:, 0]\n')
+    with pytest.raises(ValueError, match='defines no history-matching hook'):
+        load_hooks(str(empty))
+    twice = tmp_path / 'twice.py'
+    twice.write_text('from libcuflynx.emulators.history_matching_hooks import hm_implausibility\n'
+                     '@hm_implausibility\ndef a(ctx, t): return t[:, 0]\n'
+                     '@hm_implausibility\ndef b(ctx, t): return t[:, 0]\n')
+    with pytest.raises(ValueError, match='marks two'):
+        load_hooks(str(twice))
+    good = tmp_path / 'good.py'
+    good.write_text('from libcuflynx.emulators.history_matching_hooks import hm_allocation\n'
+                    '@hm_allocation\ndef pick(ctx, t, n): return t[:n]\n')
+    assert set(load_hooks(str(good))) == {'allocation'}
+
+
+@pytest.mark.unit
+def test_allocation_output_becomes_full_rows():
+    from libcuflynx.emulators.history_matching_hooks import as_rows
+    ctx = SimpleNamespace(theta_labels=['C', 'R'], bc_labels=['u'], bc_values=np.array([1.0]))
+
+    def full_inputs(theta, bc_values=None):
+        theta = np.atleast_2d(theta)
+        bcs = np.broadcast_to(np.atleast_2d(ctx.bc_values if bc_values is None else bc_values),
+                              (len(theta), 1))
+        return np.concatenate([theta, bcs], axis=1)
+    ctx.full_inputs = full_inputs
+    theta = np.array([[1.0, 2.0], [3.0, 4.0]])
+    assert as_rows(ctx, theta)[:, 2].tolist() == [1.0, 1.0]              # theta -> run's BCs
+    assert as_rows(ctx, (theta, [[0.7], [1.3]]))[:, 2].tolist() == [0.7, 1.3]
+    assert as_rows(ctx, np.array([[1.0, 2.0, 0.9]])).tolist() == [[1.0, 2.0, 0.9]]
+    with pytest.raises(ValueError, match='width'):
+        as_rows(ctx, np.ones((2, 4)))
